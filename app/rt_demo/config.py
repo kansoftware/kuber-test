@@ -3,10 +3,11 @@
 Пустая или отсутствующая переменная означает значение по умолчанию.
 Числовые значения проверяются: мусор и отрицательные числа -> ValueError.
 """
+
 import math
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Mapping, Optional
 
 
 def _get_str(env: Mapping[str, str], key: str, default: str) -> str:
@@ -16,16 +17,22 @@ def _get_str(env: Mapping[str, str], key: str, default: str) -> str:
     return raw.strip()
 
 
-def _get_int(env: Mapping[str, str], key: str, default: int, minimum: int = 0) -> int:
+def _get_int(
+    env: Mapping[str, str], key: str, default: int, minimum: int = 0
+) -> int:
     raw = env.get(key)
     if raw is None or raw.strip() == "":
         return default
     try:
         value = int(raw.strip())
     except ValueError:
-        raise ValueError(f"{key}: ожидается целое число, получено {raw!r}") from None
+        raise ValueError(
+            f"{key}: ожидается целое число, получено {raw!r}"
+        ) from None
     if value < minimum:
-        raise ValueError(f"{key}: значение должно быть >= {minimum}, получено {value}")
+        raise ValueError(
+            f"{key}: значение должно быть >= {minimum}, получено {value}"
+        )
     return value
 
 
@@ -38,7 +45,9 @@ def _get_float(env: Mapping[str, str], key: str, default: float) -> float:
     except ValueError:
         raise ValueError(f"{key}: ожидается число, получено {raw!r}") from None
     if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{key}: значение должно быть конечным и >= 0, получено {raw!r}")
+        raise ValueError(
+            f"{key}: значение должно быть конечным и >= 0, получено {raw!r}"
+        )
     return value
 
 
@@ -57,7 +66,7 @@ class Config:
     pvc_name: str = "rt-shared"
 
     @classmethod
-    def from_env(cls, env: Optional[Mapping[str, str]] = None) -> "Config":
+    def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
         if env is None:
             env = os.environ
         d = cls()
@@ -66,7 +75,9 @@ class Config:
             image=_get_str(env, "IMAGE", d.image),
             total_workers=_get_int(env, "TOTAL_WORKERS", d.total_workers),
             batch_size=_get_int(env, "BATCH_SIZE", d.batch_size, minimum=1),
-            batch_delay_sec=_get_float(env, "BATCH_DELAY_SEC", d.batch_delay_sec),
+            batch_delay_sec=_get_float(
+                env, "BATCH_DELAY_SEC", d.batch_delay_sec
+            ),
             port_workers=_get_int(env, "PORT_WORKERS", d.port_workers),
             redis_host=_get_str(env, "REDIS_HOST", d.redis_host),
             redis_port=_get_int(env, "REDIS_PORT", d.redis_port, minimum=1),

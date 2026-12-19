@@ -1,0 +1,47 @@
+# Настройки инструментов качества кода rt-demo (ruff, mypy).
+# Пакет не устанавливается через pip: код копируется в образ (см. Dockerfile).
+
+[tool.ruff]
+target-version = "py311"
+# PEP 8: максимальная длина строки — 79 символов.
+line-length = 79
+src = ["app", "tests"]
+extend-exclude = ["legacy"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle: ошибки (PEP 8)
+    "W",    # pycodestyle: предупреждения (PEP 8)
+    "F",    # pyflakes
+    "I",    # порядок импортов
+    "N",    # pep8-naming
+    "D",    # pydocstyle: docstring
+    "ANN",  # аннотации типов
+    "UP",   # современный синтаксис Python 3.11
+    "B",    # flake8-bugbear
+]
+ignore = [
+    "ANN401",  # Any допустим: манифесты и ответы API — произвольные dict
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.lint.isort]
+known-first-party = ["rt_demo"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "app:tests"
+strict = true
+# redis, kubernetes и flask на хосте не установлены (ленивый импорт).
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# Тесты: аннотации обязательны, но без строгих проверок generic'ов фейков.
+module = ["test_*", "fakes", "_path"]
+disallow_any_generics = false
+warn_return_any = false

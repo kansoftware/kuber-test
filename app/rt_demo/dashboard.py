@@ -4,6 +4,7 @@
 через fetch() к API launcher'а. Страница перезагружается JS-таймером каждые 3 с,
 кроме моментов, когда фокус в поле ввода или идёт запрос; без JS — <noscript> meta refresh.
 """
+
 import datetime
 import html
 import json
@@ -17,7 +18,9 @@ def esc(value) -> str:
 
 def _ts(value) -> str:
     try:
-        return datetime.datetime.fromtimestamp(float(value)).strftime("%H:%M:%S")
+        return datetime.datetime.fromtimestamp(float(value)).strftime(
+            "%H:%M:%S"
+        )
     except (TypeError, ValueError, OverflowError, OSError):
         return esc(value)
 
@@ -26,7 +29,10 @@ def _table(headers, rows) -> str:
     head = "".join(f"<th>{esc(h)}</th>" for h in headers)
     if not rows:
         return f'<table><tr>{head}</tr><tr><td colspan="{len(headers)}">нет данных</td></tr></table>'
-    body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in r) + "</tr>" for r in rows)
+    body = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in r) + "</tr>"
+        for r in rows
+    )
     return f"<table><tr>{head}</tr>{body}</table>"
 
 
@@ -34,34 +40,63 @@ def _pods(status) -> str:
     rows = []
     for p in status.get("pods") or []:
         name = esc(p.get("name"))
-        btn = (f'<button data-pod="{name}" onclick="delPod(this.dataset.pod)">удалить</button>'
-               if p.get("role") != "launcher" else "")
-        rows.append([name, esc(p.get("node")), esc(p.get("phase")),
-                     esc(p.get("restarts")), esc(p.get("role")), btn])
+        btn = (
+            f'<button data-pod="{name}" onclick="delPod(this.dataset.pod)">удалить</button>'
+            if p.get("role") != "launcher"
+            else ""
+        )
+        rows.append(
+            [
+                name,
+                esc(p.get("node")),
+                esc(p.get("phase")),
+                esc(p.get("restarts")),
+                esc(p.get("role")),
+                btn,
+            ]
+        )
     return _table(["Pod", "Узел", "Фаза", "Рестарты", "Роль", ""], rows)
 
 
 def _events(status) -> str:
     rows = []
     for ev in status.get("events") or []:
-        extra = {k: v for k, v in ev.items() if k not in ("type", "worker", "pod", "node", "ts")}
-        rows.append([_ts(ev.get("ts")), esc(ev.get("type")), esc(ev.get("worker")),
-                     esc(ev.get("pod")), esc(ev.get("node")),
-                     esc(json.dumps(extra, ensure_ascii=False)) if extra else ""])
+        extra = {
+            k: v
+            for k, v in ev.items()
+            if k not in ("type", "worker", "pod", "node", "ts")
+        }
+        rows.append(
+            [
+                _ts(ev.get("ts")),
+                esc(ev.get("type")),
+                esc(ev.get("worker")),
+                esc(ev.get("pod")),
+                esc(ev.get("node")),
+                esc(json.dumps(extra, ensure_ascii=False)) if extra else "",
+            ]
+        )
     return _table(["Время", "Тип", "Worker", "Pod", "Узел", "Прочее"], rows)
 
 
 def _shared(status) -> str:
     sh = status.get("shared") or {}
-    rows = [[esc(f.get("path") + ("/" if f.get("dir") else "")), esc(f.get("size")),
-             _ts(f.get("mtime"))] for f in sh.get("files") or []]
+    rows = [
+        [
+            esc(f.get("path") + ("/" if f.get("dir") else "")),
+            esc(f.get("size")),
+            _ts(f.get("mtime")),
+        ]
+        for f in sh.get("files") or []
+    ]
     note = ""
     if sh.get("truncated"):
         note += "<p>Список сокращён.</p>"
     if sh.get("error"):
         note += f'<p class="err">{esc(sh.get("error"))}</p>'
     return f"<p>Каталог: <code>{esc(sh.get('dir'))}</code></p>{note}" + _table(
-        ["Файл", "Размер", "Изменён"], rows)
+        ["Файл", "Размер", "Изменён"], rows
+    )
 
 
 _SCRIPT = """
@@ -118,9 +153,14 @@ def render(status: dict) -> str:
     alive = status.get("workers_alive") or []
     deps = status.get("worker_deployments") or []
     k8s_err = status.get("k8s_error")
-    boot_err = (f'<p class="err">Ошибка: {esc(boot.get("error"))}</p>'
-                if boot.get("error") else "")
-    k8s_err_html = f'<p class="err">Kubernetes API: {esc(k8s_err)}</p>' if k8s_err else ""
+    boot_err = (
+        f'<p class="err">Ошибка: {esc(boot.get("error"))}</p>'
+        if boot.get("error")
+        else ""
+    )
+    k8s_err_html = (
+        f'<p class="err">Kubernetes API: {esc(k8s_err)}</p>' if k8s_err else ""
+    )
     return f"""<!DOCTYPE html>
 <html lang="ru">
 <head>

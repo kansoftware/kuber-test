@@ -8,7 +8,6 @@ import _path  # noqa: F401
 from fakes import FakeConnectionError, FakeRedis
 from rt_demo import bus_init
 
-
 _RT_LOG = logging.getLogger("rt_demo")
 
 
@@ -19,7 +18,9 @@ def setUpModule():
 
 
 def tearDownModule():
-    _RT_LOG.handlers[:] = [h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)]
+    _RT_LOG.handlers[:] = [
+        h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)
+    ]
     _RT_LOG.propagate = True
 
 
@@ -55,7 +56,9 @@ class WaitForBusTest(unittest.TestCase):
     def test_returns_after_retries(self):
         r = FlakyRedis(fails=3)
         clock = FakeClock()
-        bus_init.wait_for_bus(r, timeout=120, interval=2, sleep=clock.sleep, clock=clock.time)
+        bus_init.wait_for_bus(
+            r, timeout=120, interval=2, sleep=clock.sleep, clock=clock.time
+        )
         self.assertEqual(r.pings, 4)
         self.assertEqual(clock.sleeps, [2, 2, 2])
 
@@ -64,7 +67,9 @@ class WaitForBusTest(unittest.TestCase):
         r.down = True
         clock = FakeClock()
         with self.assertRaises(TimeoutError):
-            bus_init.wait_for_bus(r, timeout=120, interval=2, sleep=clock.sleep, clock=clock.time)
+            bus_init.wait_for_bus(
+                r, timeout=120, interval=2, sleep=clock.sleep, clock=clock.time
+            )
         self.assertGreaterEqual(clock.now, 120)
         self.assertLessEqual(clock.now, 122)
 
@@ -135,8 +140,12 @@ class MainTest(unittest.TestCase):
         r.down = True
         clock = FakeClock()
         with tempfile.TemporaryDirectory() as d:
-            code = bus_init.main(env=self._env(d), redis_factory=lambda cfg: r,
-                                 sleep=clock.sleep, clock=clock.time)
+            code = bus_init.main(
+                env=self._env(d),
+                redis_factory=lambda cfg: r,
+                sleep=clock.sleep,
+                clock=clock.time,
+            )
             self.assertEqual(code, 1)
             self.assertFalse(os.path.exists(os.path.join(d, "events.log")))
 

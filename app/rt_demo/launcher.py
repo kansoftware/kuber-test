@@ -8,6 +8,7 @@ kubernetes, redis и flask импортируются лениво (Ruling R1): 
 на хосте без этих пакетов. Вся работа с Kubernetes API сосредоточена в K8sOps;
 бизнес-логика (Launcher) получает k8s/redis через параметры и тестируется с фейками.
 """
+
 import collections
 import copy
 import json
@@ -18,7 +19,7 @@ import signal
 import sys
 import threading
 import time
-from typing import Callable, Iterable, List, Optional, Sequence, Tuple
+from collections.abc import Callable, Iterable, Sequence
 
 from rt_demo import common
 from rt_demo import manifests as m
@@ -45,6 +46,7 @@ POD_SELECTOR = f"{m.PART_OF_KEY}={m.PART_OF_VALUE}"
 
 # --- ошибки ------------------------------------------------------------------
 
+
 class K8sApiError(Exception):
     """Ошибка Kubernetes API, не зависящая от пакета kubernetes."""
 
@@ -54,25 +56,26 @@ class K8sApiError(Exception):
         self.reason = reason
 
 
-class BadRequest(ValueError):
+class BadRequestError(ValueError):
     """Некорректный запрос (HTTP 400)."""
 
 
-class NotFound(LookupError):
+class NotFoundError(LookupError):
     """Объект не найден (HTTP 404)."""
 
 
-class Conflict(RuntimeError):
+class ConflictError(RuntimeError):
     """Операция уже выполняется (HTTP 409)."""
 
 
-class Cancelled(RuntimeError):
+class CancelledError(RuntimeError):
     """Bootstrap прерван (teardown)."""
 
 
 # --- чистые функции ------------------------------------------------------------
 
-def parse_worker_index(name: str) -> Optional[int]:
+
+def parse_worker_index(name: str) -> int | None:
     mt = WORKER_NAME_RE.match(name or "")
     if not mt:
         return None
@@ -80,7 +83,9 @@ def parse_worker_index(name: str) -> Optional[int]:
     return i if i >= 1 else None
 
 
-def plan_scale(existing: Iterable[str], count: int) -> Tuple[List[int], List[str]]:
+def plan_scale(
+    existing: Iterable[str], count: int
+) -> tuple[list[int], list[str]]:
     """Что создать и что удалить, чтобы worker'ов стало ровно 1..count.
 
     Возвращает (номера для создания по возрастанию, имена для удаления — с конца).
@@ -92,25 +97,27 @@ def plan_scale(existing: Iterable[str], count: int) -> Tuple[List[int], List[str
         if i is not None:
             by_index[i] = name
     to_create = [i for i in range(1, count + 1) if i not in by_index]
-    to_delete = [by_index[i] for i in sorted(by_index, reverse=True) if i > count]
+    to_delete = [
+        by_index[i] for i in sorted(by_index, reverse=True) if i > count
+    ]
     return to_create, to_delete
 
 
-def batches(items: Sequence, size: int) -> List[list]:
+def batches(items: Sequence, size: int) -> list[list]:
     size = max(1, int(size))
     items = list(items)
-    return [items[k:k + size] for k in range(0, len(items), size)]
+    return [items[k : k + size] for k in range(0, len(items), size)]
 
 
 def validate_count(value, maximum: int = MAX_WORKERS) -> int:
     if isinstance(value, bool):
-        raise BadRequest("count должен быть целым числом")
+        raise BadRequestError("count должен быть целым числом")
     if isinstance(value, str) and value.strip().isdigit():
         value = int(value.strip())
     if not isinstance(value, int):
-        raise BadRequest("count должен быть целым числом")
+        raise BadRequestError("count должен быть целым числом")
     if not 0 <= value <= maximum:
-        raise BadRequest(f"count должен быть в диапазоне 0..{maximum}")
+        raise BadRequestError(f"count должен быть в диапазоне 0..{maximum}")
     return value
 
 
@@ -126,8 +133,10 @@ def pod_summary(pod: dict) -> dict:
     meta = _meta(pod)
     spec = pod.get("spec") or {}
     status = pod.get("status") or {}
-    restarts = sum(int(cs.get("restartCount") or 0)
-                   for cs in status.get("containerStatuses") or [])
+    restarts = sum(
+        int(cs.get("restartCount") or 0)
+        for cs in status.get("containerStatuses") or []
+    )
     phase = status.get("phase") or "Unknown"
     if meta.get("deletionTimestamp"):
         phase = "Terminating"
@@ -162,12 +171,14 @@ def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> dict:
             except OSError:
                 continue
             is_dir = os.path.isdir(full)
-            result["files"].append({
-                "path": os.path.join(sub, n) if sub else n,
-                "size": 0 if is_dir else st.st_size,
-                "mtime": st.st_mtime,
-                "dir": is_dir,
-            })
+            result["files"].append(
+                {
+                    "path": os.path.join(sub, n) if sub else n,
+                    "size": 0 if is_dir else st.st_size,
+                    "mtime": st.st_mtime,
+                    "dir": is_dir,
+                }
+            )
     return result
 
 
@@ -191,7 +202,9 @@ class K8sOps:
     """
 
     def __init__(self, apis: dict, namespace: str, api_exception=Exception):
-        self.apis = apis              # {"apps": AppsV1Api, "core": CoreV1Api, "batch": BatchV1Api}
+        self.apis = (
+            apis  # {"apps": AppsV1Api, "core": CoreV1Api, "batch": BatchV1Api}
+        )
         self.namespace = namespace
         self.api_exception = api_exception
 
@@ -202,8 +215,10 @@ class K8sOps:
         try:
             return fn(*args, **kwargs)
         except self.api_exception as exc:
-            raise K8sApiError(int(getattr(exc, "status", 0) or 0),
-                              str(getattr(exc, "reason", "") or exc)) from None
+            raise K8sApiError(
+                int(getattr(exc, "status", 0) or 0),
+                str(getattr(exc, "reason", "") or exc),
+            ) from None
 
     @staticmethod
     def _json(resp) -> dict:
@@ -215,24 +230,30 @@ class K8sOps:
         return data or {}
 
     def create(self, body: dict) -> dict:
-        return self._json(self._call("create", body["kind"], self.namespace, body))
+        return self._json(
+            self._call("create", body["kind"], self.namespace, body)
+        )
 
     def replace(self, body: dict) -> dict:
         kind, name = body["kind"], body["metadata"]["name"]
         body = copy.deepcopy(body)
         current = self.get(kind, name)
         if current is None:
-            raise K8sApiError(404, "NotFound")
+            raise K8sApiError(404, "NotFoundError")
         rv = _meta(current).get("resourceVersion")
         if rv:
             body["metadata"]["resourceVersion"] = rv
-        return self._json(self._call("replace", kind, name, self.namespace, body))
+        return self._json(
+            self._call("replace", kind, name, self.namespace, body)
+        )
 
     def patch(self, body: dict) -> dict:
         kind, name = body["kind"], body["metadata"]["name"]
-        return self._json(self._call("patch", kind, name, self.namespace, body))
+        return self._json(
+            self._call("patch", kind, name, self.namespace, body)
+        )
 
-    def get(self, kind: str, name: str) -> Optional[dict]:
+    def get(self, kind: str, name: str) -> dict | None:
         try:
             return self._json(self._call("read", kind, name, self.namespace))
         except K8sApiError as exc:
@@ -242,33 +263,47 @@ class K8sOps:
 
     def delete(self, kind: str, name: str) -> bool:
         try:
-            self._call("delete", kind, name, self.namespace,
-                       propagation_policy="Background")
+            self._call(
+                "delete",
+                kind,
+                name,
+                self.namespace,
+                propagation_policy="Background",
+            )
         except K8sApiError as exc:
             if exc.status == 404:
                 return False
             raise
         return True
 
-    def list(self, kind: str, selector: Optional[str] = None) -> List[dict]:
+    def list(self, kind: str, selector: str | None = None) -> list[dict]:
         kwargs = {"label_selector": selector} if selector else {}
-        return list(self._json(self._call("list", kind, self.namespace, **kwargs))
-                    .get("items") or [])
+        return list(
+            self._json(self._call("list", kind, self.namespace, **kwargs)).get(
+                "items"
+            )
+            or []
+        )
 
 
 def make_k8s(cfg: Config) -> K8sOps:
     """K8sOps на in-cluster конфигурации (ленивый импорт kubernetes)."""
-    from kubernetes import client, config as kconfig  # noqa: WPS433 — Ruling R1
+    from kubernetes import client  # noqa: WPS433 — Ruling R1
+    from kubernetes import config as kconfig
     from kubernetes.client.rest import ApiException  # noqa: WPS433
 
     kconfig.load_incluster_config()
     api = client.ApiClient()
-    apis = {"apps": client.AppsV1Api(api), "core": client.CoreV1Api(api),
-            "batch": client.BatchV1Api(api)}
+    apis = {
+        "apps": client.AppsV1Api(api),
+        "core": client.CoreV1Api(api),
+        "batch": client.BatchV1Api(api),
+    }
     return K8sOps(apis, cfg.namespace, ApiException)
 
 
 # --- события шины -------------------------------------------------------------------
+
 
 class EventBuffer:
     """Кольцевой буфер последних событий rt:events (потокобезопасный)."""
@@ -291,14 +326,19 @@ class EventBuffer:
             self._items.append(ev)
         return ev
 
-    def recent(self) -> List[dict]:
+    def recent(self) -> list[dict]:
         """События, новые первыми."""
         with self._lock:
             return list(reversed(self._items))
 
 
-def run_subscriber(redis_factory: Callable, events: EventBuffer, stop: threading.Event,
-                   backoff_initial: float = 1.0, backoff_max: float = 30.0) -> None:
+def run_subscriber(
+    redis_factory: Callable,
+    events: EventBuffer,
+    stop: threading.Event,
+    backoff_initial: float = 1.0,
+    backoff_max: float = 30.0,
+) -> None:
     """Подписка на rt:events до stop; при ошибках — переподключение с backoff."""
     backoff = backoff_initial
     while not stop.is_set():
@@ -313,8 +353,12 @@ def run_subscriber(redis_factory: Callable, events: EventBuffer, stop: threading
                 if msg and msg.get("type") == "message":
                     events.add(msg.get("data"))
         except Exception as exc:  # noqa: BLE001 — шина может быть недоступна
-            log.warning("подписка на %s: %s; повтор через %.1f с",
-                        common.EVENTS_CHANNEL, exc, backoff)
+            log.warning(
+                "подписка на %s: %s; повтор через %.1f с",
+                common.EVENTS_CHANNEL,
+                exc,
+                backoff,
+            )
             stop.wait(backoff)
             backoff = min(backoff * 2, backoff_max)
         finally:
@@ -327,13 +371,19 @@ def run_subscriber(redis_factory: Callable, events: EventBuffer, stop: threading
 
 # --- бизнес-логика ----------------------------------------------------------------------
 
+
 class Launcher:
-    def __init__(self, k8s, cfg: Config, redis_factory: Callable,
-                 sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], float] = time.monotonic,
-                 events: Optional[EventBuffer] = None,
-                 max_workers: int = MAX_WORKERS,
-                 poll_interval: float = POLL_INTERVAL):
+    def __init__(
+        self,
+        k8s,
+        cfg: Config,
+        redis_factory: Callable,
+        sleep: Callable[[float], None] = time.sleep,
+        clock: Callable[[], float] = time.monotonic,
+        events: EventBuffer | None = None,
+        max_workers: int = MAX_WORKERS,
+        poll_interval: float = POLL_INTERVAL,
+    ):
         self.k8s = k8s
         self.cfg = cfg
         self.redis_factory = redis_factory
@@ -348,10 +398,16 @@ class Launcher:
         self._boot_lock = threading.Lock()
         # Флаг отмены текущего запуска bootstrap (None — bootstrap не идёт).
         # У каждого запуска свой Event, поэтому teardown не влияет на scale и следующие запуски.
-        self._boot_cancel: Optional[threading.Event] = None
+        self._boot_cancel: threading.Event | None = None
         self._boot_thread = None
-        self._boot = {"phase": "idle", "running": False, "error": None,
-                      "started_at": None, "finished_at": None, "runs": 0}
+        self._boot = {
+            "phase": "idle",
+            "running": False,
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+            "runs": 0,
+        }
 
     # --- redis
     def redis(self):
@@ -377,12 +433,17 @@ class Launcher:
 
     # --- ожидания
     @staticmethod
-    def _check_cancel(cancel: Optional[threading.Event]):
+    def _check_cancel(cancel: threading.Event | None):
         if cancel is not None and cancel.is_set():
-            raise Cancelled("bootstrap прерван (teardown)")
+            raise CancelledError("bootstrap прерван (teardown)")
 
-    def _wait(self, what: str, timeout: float, done: Callable[[], bool],
-              cancel: Optional[threading.Event] = None) -> None:
+    def _wait(
+        self,
+        what: str,
+        timeout: float,
+        done: Callable[[], bool],
+        cancel: threading.Event | None = None,
+    ) -> None:
         deadline = self.clock() + timeout
         while True:
             self._check_cancel(cancel)
@@ -392,22 +453,45 @@ class Launcher:
                 raise TimeoutError(f"{what}: не дождались за {timeout:.0f} с")
             self.sleep(self.poll_interval)
 
-    def wait_deployment_ready(self, name: str, timeout: float = REDIS_READY_TIMEOUT,
-                              cancel: Optional[threading.Event] = None) -> None:
+    def wait_deployment_ready(
+        self,
+        name: str,
+        timeout: float = REDIS_READY_TIMEOUT,
+        cancel: threading.Event | None = None,
+    ) -> None:
         def ready():
             d = self.k8s.get("Deployment", name)
-            return bool(d) and int((d.get("status") or {}).get("readyReplicas") or 0) >= 1
+            return (
+                bool(d)
+                and int((d.get("status") or {}).get("readyReplicas") or 0) >= 1
+            )
+
         self._wait(f"готовность Deployment {name}", timeout, ready, cancel)
 
-    def wait_gone(self, kind: str, name: str, timeout: float = JOB_GONE_TIMEOUT,
-                  cancel: Optional[threading.Event] = None) -> None:
-        self._wait(f"удаление {kind} {name}", timeout,
-                   lambda: self.k8s.get(kind, name) is None, cancel)
+    def wait_gone(
+        self,
+        kind: str,
+        name: str,
+        timeout: float = JOB_GONE_TIMEOUT,
+        cancel: threading.Event | None = None,
+    ) -> None:
+        self._wait(
+            f"удаление {kind} {name}",
+            timeout,
+            lambda: self.k8s.get(kind, name) is None,
+            cancel,
+        )
 
-    def wait_job(self, name: str, timeout: float = JOB_DONE_TIMEOUT,
-                 cancel: Optional[threading.Event] = None) -> None:
+    def wait_job(
+        self,
+        name: str,
+        timeout: float = JOB_DONE_TIMEOUT,
+        cancel: threading.Event | None = None,
+    ) -> None:
         """Ждёт succeeded>=1. Ошибка — по условию Failed=True (его ставит Job-контроллер
-        при исчерпании backoffLimit) или, на всякий случай, если failed > backoffLimit."""
+        при исчерпании backoffLimit) или, на всякий случай, если failed > backoffLimit.
+        """
+
         def done():
             job = self.k8s.get("Job", name)
             if not job:
@@ -416,16 +500,22 @@ class Launcher:
             if int(st.get("succeeded") or 0) >= 1:
                 return True
             limit = int((job.get("spec") or {}).get("backoffLimit", 6))
-            failed_cond = any(c.get("type") == "Failed" and c.get("status") == "True"
-                              for c in st.get("conditions") or [])
+            failed_cond = any(
+                c.get("type") == "Failed" and c.get("status") == "True"
+                for c in st.get("conditions") or []
+            )
             if failed_cond or int(st.get("failed") or 0) > limit:
-                raise RuntimeError(f"Job {name} завершился ошибкой (failed={st.get('failed')})")
+                raise RuntimeError(
+                    f"Job {name} завершился ошибкой (failed={st.get('failed')})"
+                )
             return False
+
         self._wait(f"завершение Job {name}", timeout, done, cancel)
 
     # --- worker'ы
-    def create_workers(self, indices: Sequence[int],
-                       cancel: Optional[threading.Event] = None) -> List[str]:
+    def create_workers(
+        self, indices: Sequence[int], cancel: threading.Event | None = None
+    ) -> list[str]:
         """Создаёт (ensure) worker'ы пачками BATCH_SIZE с паузой BATCH_DELAY_SEC.
 
         cancel передаёт только bootstrap; scale не отменяется.
@@ -441,18 +531,29 @@ class Launcher:
                 if svc is not None:
                     self.ensure(svc)
                 created.append(m.worker_name(i))
-            log.info("пачка %d: %s", k + 1, ", ".join(m.worker_name(i) for i in batch))
+            log.info(
+                "пачка %d: %s",
+                k + 1,
+                ", ".join(m.worker_name(i) for i in batch),
+            )
         return created
 
     def _delete_worker_objects(self, name: str) -> dict:
-        return {"deployment": self.k8s.delete("Deployment", name),
-                "service": self.k8s.delete("Service", name)}
+        return {
+            "deployment": self.k8s.delete("Deployment", name),
+            "service": self.k8s.delete("Service", name),
+        }
 
     def scale(self, count) -> dict:
         count = validate_count(count, self.max_workers)
         with self._scale_lock:
-            deps = [_name(d) for d in self.k8s.list("Deployment", m.WORKER_SELECTOR)]
-            svcs = [_name(s) for s in self.k8s.list("Service", m.WORKER_SELECTOR)]
+            deps = [
+                _name(d)
+                for d in self.k8s.list("Deployment", m.WORKER_SELECTOR)
+            ]
+            svcs = [
+                _name(s) for s in self.k8s.list("Service", m.WORKER_SELECTOR)
+            ]
             to_create, to_delete = plan_scale(deps, count)
             _, orphan_svcs = plan_scale(set(svcs) - set(deps), count)
             for name in to_delete:
@@ -460,34 +561,45 @@ class Launcher:
             for name in orphan_svcs:
                 self.k8s.delete("Service", name)
             created = self.create_workers(to_create)
-        log.info("масштабирование до %d: создано %d, удалено %d", count, len(created), len(to_delete))
+        log.info(
+            "масштабирование до %d: создано %d, удалено %d",
+            count,
+            len(created),
+            len(to_delete),
+        )
         return {"count": count, "created": created, "deleted": to_delete}
 
     def delete_worker(self, name: str) -> dict:
         if parse_worker_index(name) is None:
-            raise BadRequest(f"недопустимое имя worker'а: {name!r}")
+            raise BadRequestError(f"недопустимое имя worker'а: {name!r}")
         with self._scale_lock:
             res = self._delete_worker_objects(name)
         if not any(res.values()):
-            raise NotFound(f"worker {name} не найден")
+            raise NotFoundError(f"worker {name} не найден")
         return dict(res, name=name)
 
     def delete_pod(self, name: str) -> dict:
         if not name or len(name) > 253 or not K8S_NAME_RE.match(name):
-            raise BadRequest(f"недопустимое имя pod'а: {name!r}")
+            raise BadRequestError(f"недопустимое имя pod'а: {name!r}")
         pod = self.k8s.get("Pod", name)
         if pod is None:
-            raise NotFound(f"pod {name} не найден")
-        if (_meta(pod).get("labels") or {}).get(m.PART_OF_KEY) != m.PART_OF_VALUE:
-            raise BadRequest(f"pod {name} не относится к rt-demo")
+            raise NotFoundError(f"pod {name} не найден")
+        if (_meta(pod).get("labels") or {}).get(
+            m.PART_OF_KEY
+        ) != m.PART_OF_VALUE:
+            raise BadRequestError(f"pod {name} не относится к rt-demo")
         self.k8s.delete("Pod", name)
         log.info("удалён pod %s", name)
         return {"deleted": name}
 
     def broadcast(self, cmd) -> dict:
         if cmd not in BROADCAST_COMMANDS:
-            raise BadRequest(f"cmd должен быть одним из {', '.join(BROADCAST_COMMANDS)}")
-        receivers = self.redis().publish(common.COMMANDS_CHANNEL, json.dumps({"cmd": cmd}))
+            raise BadRequestError(
+                f"cmd должен быть одним из {', '.join(BROADCAST_COMMANDS)}"
+            )
+        receivers = self.redis().publish(
+            common.COMMANDS_CHANNEL, json.dumps({"cmd": cmd})
+        )
         return {"cmd": cmd, "receivers": receivers}
 
     def teardown(self) -> dict:
@@ -499,7 +611,9 @@ class Launcher:
         deleted = {}
         with self._scale_lock:
             for kind in ("Deployment", "Service", "Job"):
-                names = [_name(o) for o in self.k8s.list(kind, m.TEARDOWN_SELECTOR)]
+                names = [
+                    _name(o) for o in self.k8s.list(kind, m.TEARDOWN_SELECTOR)
+                ]
                 deleted[kind] = [n for n in names if self.k8s.delete(kind, n)]
         log.info("teardown: %s", deleted)
         return {"deleted": deleted}
@@ -510,7 +624,7 @@ class Launcher:
         with self._boot_lock:
             self._boot["phase"] = phase
 
-    def bootstrap(self, cancel: Optional[threading.Event] = None) -> None:
+    def bootstrap(self, cancel: threading.Event | None = None) -> None:
         """Полный bootstrap; ошибки записываются в статус (не пробрасываются).
 
         cancel — флаг отмены этого запуска (teardown); по умолчанию — новый.
@@ -534,20 +648,29 @@ class Launcher:
 
             self._set_phase("workers")
             with self._scale_lock:
-                self.create_workers(range(1, self.cfg.total_workers + 1), cancel=cancel)
+                self.create_workers(
+                    range(1, self.cfg.total_workers + 1), cancel=cancel
+                )
             self._finish("done", None)
         except Exception as exc:  # noqa: BLE001 — статус показывается в дашборде
             log.error("bootstrap: ошибка: %s", exc)
-            self._finish("cancelled" if isinstance(exc, Cancelled) else "error", str(exc))
+            self._finish(
+                "cancelled" if isinstance(exc, CancelledError) else "error",
+                str(exc),
+            )
         finally:
             with self._boot_lock:
                 if self._boot_cancel is cancel:
                     self._boot_cancel = None
 
-    def _finish(self, phase: str, error: Optional[str]) -> None:
+    def _finish(self, phase: str, error: str | None) -> None:
         with self._boot_lock:
-            self._boot.update(phase=phase, error=error, running=False,
-                              finished_at=common.iso_now())
+            self._boot.update(
+                phase=phase,
+                error=error,
+                running=False,
+                finished_at=common.iso_now(),
+            )
         log.info("bootstrap: %s", phase)
 
     def start_bootstrap(self) -> bool:
@@ -555,13 +678,22 @@ class Launcher:
         with self._boot_lock:
             if self._boot["running"]:
                 return False
-            self._boot.update(running=True, phase="starting", error=None,
-                              started_at=common.iso_now(), finished_at=None)
+            self._boot.update(
+                running=True,
+                phase="starting",
+                error=None,
+                started_at=common.iso_now(),
+                finished_at=None,
+            )
             self._boot["runs"] += 1
             cancel = threading.Event()
             self._boot_cancel = cancel
-            t = threading.Thread(target=self.bootstrap, args=(cancel,), name="bootstrap",
-                                 daemon=True)
+            t = threading.Thread(
+                target=self.bootstrap,
+                args=(cancel,),
+                name="bootstrap",
+                daemon=True,
+            )
             self._boot_thread = t
         t.start()
         return True
@@ -576,22 +708,31 @@ class Launcher:
             "namespace": self.cfg.namespace,
             "total_workers": self.cfg.total_workers,
             "bootstrap": self.bootstrap_status(),
-            "pods": [], "worker_deployments": [], "k8s_error": None,
-            "bus": "ok", "workers_alive": [],
+            "pods": [],
+            "worker_deployments": [],
+            "k8s_error": None,
+            "bus": "ok",
+            "workers_alive": [],
             "events": self.events.recent(),
             "shared": list_shared(self.cfg.shared_dir),
         }
         try:
-            out["pods"] = sorted((pod_summary(p) for p in self.k8s.list("Pod", POD_SELECTOR)),
-                                 key=lambda p: p["name"])
+            out["pods"] = sorted(
+                (pod_summary(p) for p in self.k8s.list("Pod", POD_SELECTOR)),
+                key=lambda p: p["name"],
+            )
             out["worker_deployments"] = sorted(
-                _name(d) for d in self.k8s.list("Deployment", m.WORKER_SELECTOR))
+                _name(d)
+                for d in self.k8s.list("Deployment", m.WORKER_SELECTOR)
+            )
         except Exception as exc:  # noqa: BLE001
             out["k8s_error"] = str(exc)
         try:
             prefix = common.hb_key("")
             out["workers_alive"] = sorted(
-                k[len(prefix):] for k in self.redis().scan_iter(match=prefix + "*"))
+                k[len(prefix) :]
+                for k in self.redis().scan_iter(match=prefix + "*")
+            )
         except Exception as exc:  # noqa: BLE001
             out["bus"] = f"down: {exc}"
         return out
@@ -599,10 +740,10 @@ class Launcher:
 
 # HTTP-статусы для ошибок бизнес-логики (проверяются без Flask).
 ERROR_STATUS = {
-    BadRequest: 400,
-    NotFound: 404,
-    Conflict: 409,
-    Cancelled: 409,  # операция прервана teardown'ом
+    BadRequestError: 400,
+    NotFoundError: 404,
+    ConflictError: 409,
+    CancelledError: 409,  # операция прервана teardown'ом
     K8sApiError: 502,
 }
 
@@ -615,10 +756,13 @@ def http_status(exc: BaseException) -> int:
 
 
 def error_message(exc: BaseException) -> str:
-    return f"Kubernetes API: {exc}" if isinstance(exc, K8sApiError) else str(exc)
+    return (
+        f"Kubernetes API: {exc}" if isinstance(exc, K8sApiError) else str(exc)
+    )
 
 
 # --- Flask ------------------------------------------------------------------------------------
+
 
 def create_app(launcher: Launcher):
     from flask import Flask, Response, jsonify, request  # noqa: WPS433 — Ruling R1
@@ -647,12 +791,14 @@ def create_app(launcher: Launcher):
 
     @app.get("/")
     def index():
-        return Response(dashboard.render(launcher.status()), mimetype="text/html")
+        return Response(
+            dashboard.render(launcher.status()), mimetype="text/html"
+        )
 
     @app.post("/api/bootstrap")
     def api_bootstrap():
         if not launcher.start_bootstrap():
-            raise Conflict("bootstrap уже выполняется")
+            raise ConflictError("bootstrap уже выполняется")
         return jsonify(started=True), 202
 
     @app.post("/api/workers")
@@ -671,7 +817,7 @@ def create_app(launcher: Launcher):
     def api_broadcast():
         try:
             return jsonify(launcher.broadcast(body().get("cmd")))
-        except BadRequest:
+        except BadRequestError:
             raise
         except Exception as exc:  # noqa: BLE001 — шина недоступна
             return jsonify(error=f"шина недоступна: {exc}"), 503
@@ -703,8 +849,12 @@ def main() -> int:
     redis_factory = lambda: common.connect_redis(cfg)  # noqa: E731
     launcher = Launcher(k8s, cfg, redis_factory)
     stop = threading.Event()
-    threading.Thread(target=run_subscriber, args=(redis_factory, launcher.events, stop),
-                     name="events", daemon=True).start()
+    threading.Thread(
+        target=run_subscriber,
+        args=(redis_factory, launcher.events, stop),
+        name="events",
+        daemon=True,
+    ).start()
     launcher.start_bootstrap()
     app = create_app(launcher)
     log.info("HTTP на 0.0.0.0:%d", HTTP_PORT)

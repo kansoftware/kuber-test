@@ -13,7 +13,6 @@ import _path  # noqa: F401
 from fakes import FakeRedis
 from rt_demo import worker as wmod
 
-
 _RT_LOG = logging.getLogger("rt_demo")
 
 
@@ -25,7 +24,9 @@ def setUpModule():
 
 
 def tearDownModule():
-    _RT_LOG.handlers[:] = [h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)]
+    _RT_LOG.handlers[:] = [
+        h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)
+    ]
     _RT_LOG.propagate = True
 
 
@@ -41,8 +42,13 @@ class WorkerTestBase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.shared = self._tmp.name
         self.r = FakeRedis()
-        self.w = wmod.Worker(name="rt-worker-001", pod="pod-a", node="node-1",
-                             shared_dir=self.shared, redis=self.r)
+        self.w = wmod.Worker(
+            name="rt-worker-001",
+            pod="pod-a",
+            node="node-1",
+            shared_dir=self.shared,
+            redis=self.r,
+        )
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -92,7 +98,9 @@ class StartTest(WorkerTestBase):
     def test_start_bus_down_then_registers_on_heartbeat(self):
         self.r.down = True
         self.assertFalse(self.w.start())
-        self.assertEqual(len(self.read("events.log")), 1)  # строка всё равно пишется
+        self.assertEqual(
+            len(self.read("events.log")), 1
+        )  # строка всё равно пишется
         self.w.heartbeat()
         self.assertEqual(len(self.read("workers", "rt-worker-001.log")), 1)
         self.r.down = False
@@ -100,7 +108,9 @@ class StartTest(WorkerTestBase):
         self.assertEqual(self.r.smembers("rt:workers"), {"rt-worker-001"})
         self.assertEqual(len(events(self.r, "started")), 1)
         self.assertIsNotNone(self.r.get("rt:hb:rt-worker-001"))
-        self.assertEqual(len(self.read("events.log")), 1)  # started в лог один раз
+        self.assertEqual(
+            len(self.read("events.log")), 1
+        )  # started в лог один раз
 
 
 class HeartbeatTest(WorkerTestBase):
@@ -137,10 +147,13 @@ class ReRegisterTest(WorkerTestBase):
         h = self.r.hgetall("rt:worker:rt-worker-001")
         self.assertEqual((h["pod"], h["node"]), ("pod-a", "node-1"))
         self.assertIsNotNone(self.r.get("rt:hb:rt-worker-001"))
-        self.assertEqual(len(events(self.r, "started")), 2)  # появление снова видно на шине
+        self.assertEqual(
+            len(events(self.r, "started")), 2
+        )  # появление снова видно на шине
 
     def test_reregister_after_rt_keys_deleted_by_bus_init(self):
         from rt_demo import bus_init
+
         self.w.start()
         bus_init.reset_bus(self.r)
         self.w.heartbeat()
@@ -168,7 +181,9 @@ class ReRegisterTest(WorkerTestBase):
         first = self.r.hgetall("rt:worker:rt-worker-001")["started"]
         self.r.flushall()
         self.w.heartbeat()
-        self.assertEqual(self.r.hgetall("rt:worker:rt-worker-001")["started"], first)
+        self.assertEqual(
+            self.r.hgetall("rt:worker:rt-worker-001")["started"], first
+        )
 
 
 class CommandTest(WorkerTestBase):
@@ -198,10 +213,15 @@ class CommandTest(WorkerTestBase):
     def test_listener_thread(self):
         self.w.start()
         stop = threading.Event()
-        t = threading.Thread(target=self.w.listen_commands, args=(stop,), daemon=True)
+        t = threading.Thread(
+            target=self.w.listen_commands, args=(stop,), daemon=True
+        )
         t.start()
         deadline = time.time() + 2
-        while not self.r._subscribers.get("rt:commands") and time.time() < deadline:
+        while (
+            not self.r._subscribers.get("rt:commands")
+            and time.time() < deadline
+        ):
             time.sleep(0.01)
         self.r.publish("rt:commands", json.dumps({"cmd": "ping"}))
         while not events(self.r, "pong") and time.time() < deadline:
@@ -215,12 +235,17 @@ class CommandTest(WorkerTestBase):
         self.w.retry_sec = 0.05
         self.r.down = True
         stop = threading.Event()
-        t = threading.Thread(target=self.w.listen_commands, args=(stop,), daemon=True)
+        t = threading.Thread(
+            target=self.w.listen_commands, args=(stop,), daemon=True
+        )
         t.start()
         time.sleep(0.05)
         self.r.down = False
         deadline = time.time() + 2
-        while not self.r._subscribers.get("rt:commands") and time.time() < deadline:
+        while (
+            not self.r._subscribers.get("rt:commands")
+            and time.time() < deadline
+        ):
             time.sleep(0.01)
         self.r.publish("rt:commands", "ping")
         while not events(self.r, "pong") and time.time() < deadline:
@@ -243,10 +268,17 @@ class StatusTest(WorkerTestBase):
     def test_response_down_no_dir(self):
         r = FakeRedis()
         r.down = True
-        w = wmod.Worker(name="w", pod="p", node="n",
-                        shared_dir=os.path.join(self.shared, "missing"), redis=r)
-        self.assertEqual(w.tcp_response(),
-                         "RT-SYSTEM-OK: Hello from w pod=p node=n bus=down shared_files=0\n")
+        w = wmod.Worker(
+            name="w",
+            pod="p",
+            node="n",
+            shared_dir=os.path.join(self.shared, "missing"),
+            redis=r,
+        )
+        self.assertEqual(
+            w.tcp_response(),
+            "RT-SYSTEM-OK: Hello from w pod=p node=n bus=down shared_files=0\n",
+        )
 
 
 class TcpServerTest(WorkerTestBase):
@@ -264,7 +296,11 @@ class TcpServerTest(WorkerTestBase):
                     if not chunk:
                         break
                     data += chunk
-            self.assertTrue(data.decode().startswith("RT-SYSTEM-OK: Hello from rt-worker-001 "))
+            self.assertTrue(
+                data.decode().startswith(
+                    "RT-SYSTEM-OK: Hello from rt-worker-001 "
+                )
+            )
             self.assertTrue(data.endswith(b"\n"))
         finally:
             srv.shutdown()
@@ -280,20 +316,29 @@ class TcpServerTest(WorkerTestBase):
         t.start()
         try:
             for i in range(30):
-                with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                with socket.create_connection(
+                    ("127.0.0.1", port), timeout=3
+                ) as s:
                     s.sendall(b"\n")
                     # Дать серверу время ответить и (в старой версии) закрыть сокет
                     # с непрочитанным "\n" -> RST. nc по POLLERR/ECONNRESET теряет
                     # ответ; Python-recv отдал бы буфер, поэтому проверяем сам RST.
                     time.sleep(0.01)
                     p = select.poll()
-                    p.register(s, select.POLLIN | select.POLLERR | select.POLLHUP)
+                    p.register(
+                        s, select.POLLIN | select.POLLERR | select.POLLHUP
+                    )
                     revents = 0
                     for _fd, ev in p.poll(0):
                         revents |= ev
-                    self.assertFalse(revents & select.POLLERR, f"RST на итерации {i}")
-                    self.assertEqual(s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0,
-                                     f"ошибка сокета на итерации {i}")
+                    self.assertFalse(
+                        revents & select.POLLERR, f"RST на итерации {i}"
+                    )
+                    self.assertEqual(
+                        s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR),
+                        0,
+                        f"ошибка сокета на итерации {i}",
+                    )
                     s.shutdown(socket.SHUT_WR)
                     data = b""
                     while True:
@@ -332,13 +377,17 @@ class RunTest(WorkerTestBase):
     def test_run_until_stop(self):
         stop = threading.Event()
         self.w.heartbeat_sec = 0.02
-        t = threading.Thread(target=wmod.run, args=(self.w, stop, 0), daemon=True)
+        t = threading.Thread(
+            target=wmod.run, args=(self.w, stop, 0), daemon=True
+        )
         t.start()
         time.sleep(0.15)
         stop.set()
         t.join(3)
         self.assertFalse(t.is_alive())
-        self.assertGreaterEqual(len(self.read("workers", "rt-worker-001.log")), 2)
+        self.assertGreaterEqual(
+            len(self.read("workers", "rt-worker-001.log")), 2
+        )
         self.assertEqual(len(events(self.r, "started")), 1)
         self.assertEqual(len(events(self.r, "stopping")), 1)
         self.assertEqual(self.r.smembers("rt:workers"), set())
@@ -349,6 +398,7 @@ class SignalTest(unittest.TestCase):
 
     def test_sigterm_stops_main(self):
         from unittest import mock
+
         captured = {}
         stop_seen = threading.Event()
 
@@ -361,11 +411,19 @@ class SignalTest(unittest.TestCase):
         old_term = signal.getsignal(signal.SIGTERM)
         old_int = signal.getsignal(signal.SIGINT)
         try:
-            with tempfile.TemporaryDirectory() as d, \
-                    mock.patch.object(wmod, "run", fake_run), \
-                    mock.patch.object(wmod.common, "setup_logging"), \
-                    mock.patch.object(wmod, "worker_from_env",
-                                      return_value=(wmod.Worker("w", "p", "n", d, FakeRedis()), 0)):
+            with (
+                tempfile.TemporaryDirectory() as d,
+                mock.patch.object(wmod, "run", fake_run),
+                mock.patch.object(wmod.common, "setup_logging"),
+                mock.patch.object(
+                    wmod,
+                    "worker_from_env",
+                    return_value=(
+                        wmod.Worker("w", "p", "n", d, FakeRedis()),
+                        0,
+                    ),
+                ),
+            ):
                 self.assertEqual(wmod.main(), 0)
         finally:
             signal.signal(signal.SIGTERM, old_term)
@@ -377,21 +435,34 @@ class FromEnvTest(unittest.TestCase):
     def test_env(self):
         r = FakeRedis()
         w, port = wmod.worker_from_env(
-            {"WORKER_NAME": "rt-worker-002", "LISTEN_PORT": "10002",
-             "POD_NAME": "p2", "NODE_NAME": "n2", "SHARED_DIR": "/tmp/x"},
-            redis_factory=lambda cfg: r)
-        self.assertEqual((w.name, w.pod, w.node, w.shared_dir), ("rt-worker-002", "p2", "n2", "/tmp/x"))
+            {
+                "WORKER_NAME": "rt-worker-002",
+                "LISTEN_PORT": "10002",
+                "POD_NAME": "p2",
+                "NODE_NAME": "n2",
+                "SHARED_DIR": "/tmp/x",
+            },
+            redis_factory=lambda cfg: r,
+        )
+        self.assertEqual(
+            (w.name, w.pod, w.node, w.shared_dir),
+            ("rt-worker-002", "p2", "n2", "/tmp/x"),
+        )
         self.assertEqual(port, 10002)
 
     def test_defaults(self):
-        w, port = wmod.worker_from_env({}, redis_factory=lambda cfg: FakeRedis())
+        w, port = wmod.worker_from_env(
+            {}, redis_factory=lambda cfg: FakeRedis()
+        )
         self.assertEqual(port, 0)
         self.assertEqual(w.pod, "-")
         self.assertTrue(w.name)
 
     def test_bad_port(self):
         with self.assertRaises(ValueError):
-            wmod.worker_from_env({"LISTEN_PORT": "abc"}, redis_factory=lambda cfg: FakeRedis())
+            wmod.worker_from_env(
+                {"LISTEN_PORT": "abc"}, redis_factory=lambda cfg: FakeRedis()
+            )
 
 
 if __name__ == "__main__":

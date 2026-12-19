@@ -1,7 +1,6 @@
 import unittest
 
 import _path  # noqa: F401
-
 from rt_demo.config import Config
 
 
@@ -26,6 +25,7 @@ class DefaultsTest(unittest.TestCase):
     def test_from_env_defaults_to_os_environ(self):
         import os
         from unittest import mock
+
         with mock.patch.dict(os.environ, {"TOTAL_WORKERS": "7"}):
             self.assertEqual(Config.from_env().total_workers, 7)
 
@@ -59,7 +59,9 @@ class OverridesTest(unittest.TestCase):
         self.assertEqual(cfg.pvc_name, "other-pvc")
 
     def test_whitespace_is_stripped(self):
-        cfg = Config.from_env({"TOTAL_WORKERS": " 8 ", "BATCH_DELAY_SEC": " 2 "})
+        cfg = Config.from_env(
+            {"TOTAL_WORKERS": " 8 ", "BATCH_DELAY_SEC": " 2 "}
+        )
         self.assertEqual(cfg.total_workers, 8)
         self.assertEqual(cfg.batch_delay_sec, 2.0)
 
@@ -69,8 +71,9 @@ class OverridesTest(unittest.TestCase):
         self.assertEqual(cfg.namespace, "rt-system")
 
     def test_zero_is_allowed(self):
-        cfg = Config.from_env({"TOTAL_WORKERS": "0", "PORT_WORKERS": "0",
-                               "BATCH_DELAY_SEC": "0"})
+        cfg = Config.from_env(
+            {"TOTAL_WORKERS": "0", "PORT_WORKERS": "0", "BATCH_DELAY_SEC": "0"}
+        )
         self.assertEqual(cfg.total_workers, 0)
         self.assertEqual(cfg.port_workers, 0)
         self.assertEqual(cfg.batch_delay_sec, 0.0)
@@ -78,8 +81,13 @@ class OverridesTest(unittest.TestCase):
 
 class ValidationTest(unittest.TestCase):
     def test_garbage_int(self):
-        for key in ("TOTAL_WORKERS", "BATCH_SIZE", "PORT_WORKERS",
-                    "REDIS_PORT", "BASE_PORT"):
+        for key in (
+            "TOTAL_WORKERS",
+            "BATCH_SIZE",
+            "PORT_WORKERS",
+            "REDIS_PORT",
+            "BASE_PORT",
+        ):
             with self.subTest(key=key):
                 with self.assertRaises(ValueError) as ctx:
                     Config.from_env({key: "abc"})
@@ -122,6 +130,7 @@ class ValidationTest(unittest.TestCase):
 class FrozenTest(unittest.TestCase):
     def test_frozen(self):
         import dataclasses
+
         cfg = Config()
         with self.assertRaises(dataclasses.FrozenInstanceError):
             cfg.namespace = "x"

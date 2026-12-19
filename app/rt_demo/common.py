@@ -2,6 +2,7 @@
 
 redis импортируется лениво (Ruling R1), поэтому модуль импортируется на хосте без redis.
 """
+
 import datetime
 import json
 import logging
@@ -38,7 +39,7 @@ def connect_redis(cfg, timeout: float = 3.0):
 
 
 def iso_now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    return datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
 
 
 def event_message(type_: str, **fields) -> str:
@@ -49,7 +50,9 @@ def event_message(type_: str, **fields) -> str:
     return json.dumps(msg, ensure_ascii=False)
 
 
-def format_line(event: str, worker: str = "-", pod: str = "-", node: str = "-") -> str:
+def format_line(
+    event: str, worker: str = "-", pod: str = "-", node: str = "-"
+) -> str:
     """Одна человекочитаемая строка лога общей папки (без перевода строки)."""
     return f"{iso_now()} worker={worker} pod={pod} node={node} event={event}"
 

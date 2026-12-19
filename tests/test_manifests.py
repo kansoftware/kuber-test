@@ -3,7 +3,6 @@ import sys
 import unittest
 
 import _path  # noqa: F401
-
 from rt_demo import manifests as m
 from rt_demo.config import Config
 
@@ -50,7 +49,9 @@ class GeneralTest(unittest.TestCase):
                 md = obj["metadata"]
                 self.assertEqual(md["namespace"], "rt-system")
                 self.assertEqual(md["labels"][PART_OF], "rt-demo")
-                self.assertIn(md["labels"][ROLE], ("bus", "bus-init", "worker"))
+                self.assertIn(
+                    md["labels"][ROLE], ("bus", "bus-init", "worker")
+                )
 
     def test_pod_templates_labels(self):
         for obj in all_objects():
@@ -67,8 +68,10 @@ class GeneralTest(unittest.TestCase):
             if obj["kind"] != "Deployment":
                 continue
             with self.subTest(name=obj["metadata"]["name"]):
-                self.assertEqual(obj["spec"]["selector"],
-                                 {"matchLabels": {"app": obj["metadata"]["name"]}})
+                self.assertEqual(
+                    obj["spec"]["selector"],
+                    {"matchLabels": {"app": obj["metadata"]["name"]}},
+                )
                 self.assertEqual(obj["spec"]["replicas"], 1)
 
     def test_image_pull_policy_never_everywhere(self):
@@ -89,10 +92,14 @@ class GeneralTest(unittest.TestCase):
                     self.assertIsInstance(e["value"], str, e["name"])
 
     def test_labels_helper(self):
-        self.assertEqual(m.labels("x", "worker"),
-                         {"app": "x", PART_OF: "rt-demo", ROLE: "worker"})
-        self.assertEqual(m.TEARDOWN_SELECTOR,
-                         "app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher")
+        self.assertEqual(
+            m.labels("x", "worker"),
+            {"app": "x", PART_OF: "rt-demo", ROLE: "worker"},
+        )
+        self.assertEqual(
+            m.TEARDOWN_SELECTOR,
+            "app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher",
+        )
 
 
 class RedisTest(unittest.TestCase):
@@ -104,10 +111,19 @@ class RedisTest(unittest.TestCase):
         self.assertEqual(d["metadata"]["labels"][ROLE], "bus")
         c = container(d)
         self.assertEqual(c["command"][0], "redis-server")
-        for arg in ("--bind", "0.0.0.0", "--protected-mode", "no", "--save", "",
-                    "--appendonly"):
+        for arg in (
+            "--bind",
+            "0.0.0.0",
+            "--protected-mode",
+            "no",
+            "--save",
+            "",
+            "--appendonly",
+        ):
             self.assertIn(arg, c["command"])
-        self.assertEqual(c["readinessProbe"]["exec"]["command"], ["redis-cli", "ping"])
+        self.assertEqual(
+            c["readinessProbe"]["exec"]["command"], ["redis-cli", "ping"]
+        )
         self.assertEqual(c["ports"][0]["containerPort"], 6379)
 
     def test_service(self):
@@ -174,10 +190,14 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(env["REDIS_HOST"]["value"], "redis-bus")
         self.assertEqual(env["REDIS_PORT"]["value"], "6379")
         self.assertEqual(env["SHARED_DIR"]["value"], "/shared")
-        self.assertEqual(env["POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"],
-                         "metadata.name")
-        self.assertEqual(env["NODE_NAME"]["valueFrom"]["fieldRef"]["fieldPath"],
-                         "spec.nodeName")
+        self.assertEqual(
+            env["POD_NAME"]["valueFrom"]["fieldRef"]["fieldPath"],
+            "metadata.name",
+        )
+        self.assertEqual(
+            env["NODE_NAME"]["valueFrom"]["fieldRef"]["fieldPath"],
+            "spec.nodeName",
+        )
 
     def test_listen_port_zero_for_non_port_workers(self):
         c = container(m.worker_deployment(CFG, 4))
@@ -191,23 +211,29 @@ class WorkerTest(unittest.TestCase):
 
     def test_resources(self):
         c = container(m.worker_deployment(CFG, 1))
-        self.assertEqual(c["resources"], {
-            "requests": {"cpu": "10m", "memory": "32Mi"},
-            "limits": {"memory": "128Mi"},
-        })
+        self.assertEqual(
+            c["resources"],
+            {
+                "requests": {"cpu": "10m", "memory": "32Mi"},
+                "limits": {"memory": "128Mi"},
+            },
+        )
 
     def test_tolerations(self):
         tol = pod_spec(m.worker_deployment(CFG, 5))["tolerations"]
-        self.assertEqual(sorted(t["key"] for t in tol),
-                         ["node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"])
+        self.assertEqual(
+            sorted(t["key"] for t in tol),
+            ["node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable"],
+        )
         for t in tol:
             self.assertEqual(t["operator"], "Exists")
             self.assertEqual(t["effect"], "NoExecute")
             self.assertEqual(t["tolerationSeconds"], 10)
 
     def test_worker_mounts_pvc(self):
-        BusInitJobTest.assert_pvc_mounted(self, m.worker_deployment(CFG, 9),
-                                          "rt-shared", "/shared")
+        BusInitJobTest.assert_pvc_mounted(
+            self, m.worker_deployment(CFG, 9), "rt-shared", "/shared"
+        )
 
 
 class WorkerServiceTest(unittest.TestCase):
@@ -233,13 +259,20 @@ class WorkerServiceTest(unittest.TestCase):
         self.assertEqual(env["LISTEN_PORT"]["value"], "0")
 
     def test_custom_config_propagates(self):
-        cfg = Config(namespace="ns2", image="img:2", pvc_name="pvc2",
-                     shared_dir="/data", base_port=12000)
+        cfg = Config(
+            namespace="ns2",
+            image="img:2",
+            pvc_name="pvc2",
+            shared_dir="/data",
+            base_port=12000,
+        )
         d = m.worker_deployment(cfg, 1)
         self.assertEqual(d["metadata"]["namespace"], "ns2")
         self.assertEqual(container(d)["image"], "img:2")
         BusInitJobTest.assert_pvc_mounted(self, d, "pvc2", "/data")
-        self.assertEqual(m.worker_service(cfg, 1)["spec"]["ports"][0]["nodePort"], 12001)
+        self.assertEqual(
+            m.worker_service(cfg, 1)["spec"]["ports"][0]["nodePort"], 12001
+        )
 
 
 if __name__ == "__main__":

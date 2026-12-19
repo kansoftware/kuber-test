@@ -12,6 +12,7 @@ REDIS_HOST/REDIS_PORT/SHARED_DIR (через Config).
 Недоступность Redis не роняет процесс: запись в общую папку продолжается,
 регистрация на шине и подписка повторяются, пока шина не вернётся.
 """
+
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import socketserver
 import sys
 import threading
 import time
-from typing import Callable, Mapping, Optional
+from collections.abc import Callable, Mapping
 
 from rt_demo import common
 from rt_demo.config import Config
@@ -34,7 +35,7 @@ RETRY_SEC = 2.0
 KNOWN_COMMANDS = ("ping", "touch")
 
 
-def parse_command(payload) -> Optional[str]:
+def parse_command(payload) -> str | None:
     """JSON {"cmd": "ping"|"touch"} или строка "ping"/"touch"; иначе None."""
     if payload is None:
         return None
@@ -83,10 +84,14 @@ class Worker:
         return os.path.join(self.workers_dir, f"{self.name}.touch")
 
     def _line(self, event: str) -> str:
-        return common.format_line(event, worker=self.name, pod=self.pod, node=self.node)
+        return common.format_line(
+            event, worker=self.name, pod=self.pod, node=self.node
+        )
 
     def _event(self, type_: str) -> str:
-        return common.event_message(type_, worker=self.name, pod=self.pod, node=self.node)
+        return common.event_message(
+            type_, worker=self.name, pod=self.pod, node=self.node
+        )
 
     def _write(self, path: str, event: str) -> None:
         try:
@@ -104,21 +109,30 @@ class Worker:
         """
         try:
             added = self.redis.sadd(common.WORKERS_SET, self.name)
-            self.redis.hset(common.worker_key(self.name), mapping={
-                "pod": self.pod,
-                "node": self.node,
-                "started": self.started_iso,
-            })
+            self.redis.hset(
+                common.worker_key(self.name),
+                mapping={
+                    "pod": self.pod,
+                    "node": self.node,
+                    "started": self.started_iso,
+                },
+            )
             if added:
-                self.redis.publish(common.EVENTS_CHANNEL, self._event("started"))
+                self.redis.publish(
+                    common.EVENTS_CHANNEL, self._event("started")
+                )
         except Exception as exc:  # noqa: BLE001
             self.registered = False
             log.warning("шина недоступна, регистрация отложена: %s", exc)
             return False
         if added:
-            log.info("%s на шине: %s pod=%s node=%s",
-                     "перерегистрирован" if self.registered else "зарегистрирован",
-                     self.name, self.pod, self.node)
+            log.info(
+                "%s на шине: %s pod=%s node=%s",
+                "перерегистрирован" if self.registered else "зарегистрирован",
+                self.name,
+                self.pod,
+                self.node,
+            )
         self.registered = True
         return True
 
@@ -135,7 +149,11 @@ class Worker:
         if not self.register():
             return
         try:
-            self.redis.set(common.hb_key(self.name), str(time.time()), ex=HEARTBEAT_TTL_SEC)
+            self.redis.set(
+                common.hb_key(self.name),
+                str(time.time()),
+                ex=HEARTBEAT_TTL_SEC,
+            )
         except Exception as exc:  # noqa: BLE001
             log.warning("heartbeat в шину не записан: %s", exc)
 
@@ -164,7 +182,9 @@ class Worker:
                 os.makedirs(self.workers_dir, exist_ok=True)
                 with open(self.touch_file, "w", encoding="utf-8") as f:
                     f.write(self._line("touch") + "\n")
-                self.redis.publish(common.EVENTS_CHANNEL, self._event("touched"))
+                self.redis.publish(
+                    common.EVENTS_CHANNEL, self._event("touched")
+                )
         except Exception as exc:  # noqa: BLE001
             log.warning("ошибка выполнения команды %s: %s", cmd, exc)
 
@@ -181,7 +201,11 @@ class Worker:
                     if msg and msg.get("type") == "message":
                         self.handle_command(msg.get("data"))
             except Exception as exc:  # noqa: BLE001
-                log.warning("подписка прервана, повтор через %.1f с: %s", self.retry_sec, exc)
+                log.warning(
+                    "подписка прервана, повтор через %.1f с: %s",
+                    self.retry_sec,
+                    exc,
+                )
                 stop.wait(self.retry_sec)
             finally:
                 if pubsub is not None:
@@ -205,8 +229,10 @@ class Worker:
 
     def tcp_response(self) -> str:
         bus = "ok" if self.bus_ok() else "down"
-        return (f"RT-SYSTEM-OK: Hello from {self.name} pod={self.pod} node={self.node} "
-                f"bus={bus} shared_files={self.shared_files()}\n")
+        return (
+            f"RT-SYSTEM-OK: Hello from {self.name} pod={self.pod} node={self.node} "
+            f"bus={bus} shared_files={self.shared_files()}\n"
+        )
 
 
 class _Server(socketserver.ThreadingTCPServer):
@@ -214,7 +240,9 @@ class _Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
-def make_tcp_server(worker: Worker, port: int, host: str = "0.0.0.0") -> socketserver.TCPServer:
+def make_tcp_server(
+    worker: Worker, port: int, host: str = "0.0.0.0"
+) -> socketserver.TCPServer:
     class Handler(socketserver.BaseRequestHandler):
         def handle(self):
             try:
@@ -239,12 +267,18 @@ def make_tcp_server(worker: Worker, port: int, host: str = "0.0.0.0") -> sockets
 def run(worker: Worker, stop: threading.Event, listen_port: int = 0) -> None:
     """Основной цикл: старт, подписка, TCP-сервер, heartbeat до stop, затем остановка."""
     worker.start()
-    threading.Thread(target=worker.listen_commands, args=(stop,),
-                     name="commands", daemon=True).start()
+    threading.Thread(
+        target=worker.listen_commands,
+        args=(stop,),
+        name="commands",
+        daemon=True,
+    ).start()
     server = None
     if listen_port > 0:
         server = make_tcp_server(worker, listen_port)
-        threading.Thread(target=server.serve_forever, name="tcp", daemon=True).start()
+        threading.Thread(
+            target=server.serve_forever, name="tcp", daemon=True
+        ).start()
         log.info("TCP-сервер слушает порт %d", listen_port)
     try:
         while not stop.is_set():
@@ -265,14 +299,18 @@ def _listen_port(env: Mapping[str, str]) -> int:
     try:
         port = int(raw)
     except ValueError:
-        raise ValueError(f"LISTEN_PORT: ожидается целое число, получено {raw!r}") from None
+        raise ValueError(
+            f"LISTEN_PORT: ожидается целое число, получено {raw!r}"
+        ) from None
     if not 0 <= port <= 65535:
         raise ValueError(f"LISTEN_PORT: вне диапазона 0..65535: {port}")
     return port
 
 
-def worker_from_env(env: Optional[Mapping[str, str]] = None,
-                    redis_factory: Callable = common.connect_redis):
+def worker_from_env(
+    env: Mapping[str, str] | None = None,
+    redis_factory: Callable = common.connect_redis,
+):
     if env is None:
         env = os.environ
     cfg = Config.from_env(env)
@@ -286,8 +324,14 @@ def worker_from_env(env: Optional[Mapping[str, str]] = None,
 def main() -> int:
     common.setup_logging("rt_demo.worker")
     worker, port = worker_from_env()
-    log.info("worker %s pod=%s node=%s port=%d shared=%s",
-             worker.name, worker.pod, worker.node, port, worker.shared_dir)
+    log.info(
+        "worker %s pod=%s node=%s port=%d shared=%s",
+        worker.name,
+        worker.pod,
+        worker.node,
+        port,
+        worker.shared_dir,
+    )
     stop = threading.Event()
 
     def _on_signal(signum, _frame):
@@ -295,7 +339,9 @@ def main() -> int:
         # Lock Event'а (внутри stop.wait). Прямой stop.set() или logging здесь
         # могут взять тот же нереентерабельный Lock -> самоблокировка. Поэтому
         # set() выполняет отдельный поток; главный поток отпустит Lock в wait().
-        threading.Thread(target=stop.set, name=f"signal-{signum}", daemon=True).start()
+        threading.Thread(
+            target=stop.set, name=f"signal-{signum}", daemon=True
+        ).start()
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)

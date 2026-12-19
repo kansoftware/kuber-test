@@ -6,6 +6,7 @@ publish (сообщения записываются в .published) и прос�
 
 Флаг `down=True` имитирует недоступную шину: любой вызов бросает FakeConnectionError.
 """
+
 import collections
 import fnmatch
 import threading
@@ -38,18 +39,24 @@ class FakePubSub:
             with self._redis._lock:
                 self._redis._subscribers.setdefault(_s(ch), []).append(self)
             if not self._ignore:
-                self._queue.append({"type": "subscribe", "channel": _s(ch), "data": 1})
+                self._queue.append(
+                    {"type": "subscribe", "channel": _s(ch), "data": 1}
+                )
 
     def get_message(self, timeout=0.0):
         self._redis._check()
         if self._queue:
             return self._queue.popleft()
         if timeout:
-            time.sleep(min(timeout, 0.01))  # как настоящий клиент: не крутимся вхолостую
+            time.sleep(
+                min(timeout, 0.01)
+            )  # как настоящий клиент: не крутимся вхолостую
         return None
 
     def _deliver(self, channel, message):
-        self._queue.append({"type": "message", "channel": channel, "data": message})
+        self._queue.append(
+            {"type": "message", "channel": channel, "data": message}
+        )
 
     def close(self):
         self.closed = True
@@ -63,11 +70,11 @@ class FakePubSub:
 class FakeRedis:
     def __init__(self):
         self.down = False
-        self.data = {}        # str -> str
-        self.sets = {}        # str -> set
-        self.hashes = {}      # str -> dict
-        self.expiry = {}      # str -> seconds (ex=)
-        self.published = []   # [(channel, message)]
+        self.data = {}  # str -> str
+        self.sets = {}  # str -> set
+        self.hashes = {}  # str -> dict
+        self.expiry = {}  # str -> seconds (ex=)
+        self.published = []  # [(channel, message)]
         self._subscribers = {}
         self._lock = threading.Lock()
 
@@ -113,7 +120,9 @@ class FakeRedis:
 
     def keys(self, pattern="*"):
         self._check()
-        return sorted(k for k in self._all_keys() if fnmatch.fnmatchcase(k, pattern))
+        return sorted(
+            k for k in self._all_keys() if fnmatch.fnmatchcase(k, pattern)
+        )
 
     def scan_iter(self, match=None, count=None):
         self._check()
@@ -198,6 +207,7 @@ class FakeRedis:
 
 # --- Kubernetes -------------------------------------------------------------
 
+
 class FakeK8s:
     """In-memory заменитель rt_demo.launcher.K8sOps.
 
@@ -215,7 +225,7 @@ class FakeK8s:
         self.get_counts = {}
         self.status_hook = None
         self.lingering = {}
-        self.fail_create = {}   # (kind, name) -> status, create бросает ошибку
+        self.fail_create = {}  # (kind, name) -> status, create бросает ошибку
 
     @staticmethod
     def _key(body):
@@ -237,16 +247,20 @@ class FakeK8s:
         key = self._key(body)
         self.calls.append(("replace",) + key)
         if key not in self.objects:
-            raise self.error_cls(404, "NotFound")
-        self.objects[key] = dict(body, status=self.objects[key].get("status", {}))
+            raise self.error_cls(404, "NotFoundError")
+        self.objects[key] = dict(
+            body, status=self.objects[key].get("status", {})
+        )
         return self.objects[key]
 
     def patch(self, body):
         key = self._key(body)
         self.calls.append(("patch",) + key)
         if key not in self.objects:
-            raise self.error_cls(404, "NotFound")
-        self.objects[key].update({k: v for k, v in body.items() if k != "status"})
+            raise self.error_cls(404, "NotFoundError")
+        self.objects[key].update(
+            {k: v for k, v in body.items() if k != "status"}
+        )
         return self.objects[key]
 
     def get(self, kind, name):
@@ -270,7 +284,9 @@ class FakeK8s:
         self.calls.append(("list", kind, selector))
         out = []
         for (k, _name), obj in sorted(self.objects.items()):
-            if k == kind and _matches(obj.get("metadata", {}).get("labels", {}), selector):
+            if k == kind and _matches(
+                obj.get("metadata", {}).get("labels", {}), selector
+            ):
                 out.append(obj)
         return out
 

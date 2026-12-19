@@ -3,7 +3,6 @@
 Модуль не импортирует kubernetes: результат передаётся в API-клиент
 (launcher) или сериализуется в JSON/YAML.
 """
-from typing import Optional
 
 from .config import Config
 
@@ -21,7 +20,9 @@ BUS_INIT_NAME = "bus-initializer"
 SHARED_VOLUME = "shared"
 
 # Все объекты демо, кроме самого launcher'а (используется при teardown).
-TEARDOWN_SELECTOR = f"{PART_OF_KEY}={PART_OF_VALUE},{ROLE_KEY}!={ROLE_LAUNCHER}"
+TEARDOWN_SELECTOR = (
+    f"{PART_OF_KEY}={PART_OF_VALUE},{ROLE_KEY}!={ROLE_LAUNCHER}"
+)
 WORKER_SELECTOR = f"{PART_OF_KEY}={PART_OF_VALUE},{ROLE_KEY}={ROLE_WORKER}"
 
 WORKER_TOLERATION_SECONDS = 10
@@ -37,7 +38,11 @@ def selector(name: str) -> dict:
 
 
 def _metadata(cfg: Config, name: str, role: str) -> dict:
-    return {"name": name, "namespace": cfg.namespace, "labels": labels(name, role)}
+    return {
+        "name": name,
+        "namespace": cfg.namespace,
+        "labels": labels(name, role),
+    }
 
 
 def _deployment(cfg: Config, name: str, role: str, pod_spec: dict) -> dict:
@@ -57,7 +62,10 @@ def _deployment(cfg: Config, name: str, role: str, pod_spec: dict) -> dict:
 
 
 def _shared_volume(cfg: Config) -> dict:
-    return {"name": SHARED_VOLUME, "persistentVolumeClaim": {"claimName": cfg.pvc_name}}
+    return {
+        "name": SHARED_VOLUME,
+        "persistentVolumeClaim": {"claimName": cfg.pvc_name},
+    }
 
 
 def _shared_mount(cfg: Config) -> dict:
@@ -74,12 +82,19 @@ def _bus_env(cfg: Config) -> list:
 
 def _downward_env() -> list:
     return [
-        {"name": "POD_NAME", "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}}},
-        {"name": "NODE_NAME", "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}}},
+        {
+            "name": "POD_NAME",
+            "valueFrom": {"fieldRef": {"fieldPath": "metadata.name"}},
+        },
+        {
+            "name": "NODE_NAME",
+            "valueFrom": {"fieldRef": {"fieldPath": "spec.nodeName"}},
+        },
     ]
 
 
 # --- Redis-шина ---------------------------------------------------------
+
 
 def redis_deployment(cfg: Config) -> dict:
     port = cfg.redis_port
@@ -92,11 +107,16 @@ def redis_deployment(cfg: Config) -> dict:
         "imagePullPolicy": "Never",
         "command": [
             "redis-server",
-            "--bind", "0.0.0.0",
-            "--port", str(port),
-            "--protected-mode", "no",
-            "--save", "",
-            "--appendonly", "no",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            str(port),
+            "--protected-mode",
+            "no",
+            "--save",
+            "",
+            "--appendonly",
+            "no",
         ],
         "ports": [{"name": "redis", "containerPort": port, "protocol": "TCP"}],
         "readinessProbe": {
@@ -116,13 +136,20 @@ def redis_service(cfg: Config) -> dict:
         "spec": {
             "type": "ClusterIP",
             "selector": selector(REDIS_NAME),
-            "ports": [{"name": "redis", "port": cfg.redis_port,
-                       "targetPort": cfg.redis_port, "protocol": "TCP"}],
+            "ports": [
+                {
+                    "name": "redis",
+                    "port": cfg.redis_port,
+                    "targetPort": cfg.redis_port,
+                    "protocol": "TCP",
+                }
+            ],
         },
     }
 
 
 # --- Job инициализации шины ----------------------------------------------
+
 
 def bus_init_job(cfg: Config) -> dict:
     c = {
@@ -153,6 +180,7 @@ def bus_init_job(cfg: Config) -> dict:
 
 # --- Worker'ы --------------------------------------------------------------
 
+
 def worker_name(i: int) -> str:
     if i < 1:
         raise ValueError(f"номер worker'а должен быть >= 1, получено {i}")
@@ -179,7 +207,9 @@ def worker_deployment(cfg: Config, i: int) -> dict:
         "env": [
             {"name": "WORKER_NAME", "value": name},
             {"name": "LISTEN_PORT", "value": str(port)},
-        ] + _bus_env(cfg) + _downward_env(),
+        ]
+        + _bus_env(cfg)
+        + _downward_env(),
         "resources": {
             "requests": {"cpu": "10m", "memory": "32Mi"},
             "limits": {"memory": "128Mi"},
@@ -187,12 +217,21 @@ def worker_deployment(cfg: Config, i: int) -> dict:
         "volumeMounts": [_shared_mount(cfg)],
     }
     if port:
-        c["ports"] = [{"name": "tcp", "containerPort": port, "protocol": "TCP"}]
+        c["ports"] = [
+            {"name": "tcp", "containerPort": port, "protocol": "TCP"}
+        ]
     pod_spec = {
         "tolerations": [
-            {"key": key, "operator": "Exists", "effect": "NoExecute",
-             "tolerationSeconds": WORKER_TOLERATION_SECONDS}
-            for key in ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable")
+            {
+                "key": key,
+                "operator": "Exists",
+                "effect": "NoExecute",
+                "tolerationSeconds": WORKER_TOLERATION_SECONDS,
+            }
+            for key in (
+                "node.kubernetes.io/not-ready",
+                "node.kubernetes.io/unreachable",
+            )
         ],
         "containers": [c],
         "volumes": [_shared_volume(cfg)],
@@ -200,7 +239,7 @@ def worker_deployment(cfg: Config, i: int) -> dict:
     return _deployment(cfg, name, ROLE_WORKER, pod_spec)
 
 
-def worker_service(cfg: Config, i: int) -> Optional[dict]:
+def worker_service(cfg: Config, i: int) -> dict | None:
     """Service NodePort для первых PORT_WORKERS worker'ов, иначе None."""
     if not has_port(cfg, i):
         return None
@@ -213,7 +252,14 @@ def worker_service(cfg: Config, i: int) -> Optional[dict]:
         "spec": {
             "type": "NodePort",
             "selector": selector(name),
-            "ports": [{"name": "tcp", "port": port, "targetPort": port,
-                       "nodePort": port, "protocol": "TCP"}],
+            "ports": [
+                {
+                    "name": "tcp",
+                    "port": port,
+                    "targetPort": port,
+                    "nodePort": port,
+                    "protocol": "TCP",
+                }
+            ],
         },
     }
