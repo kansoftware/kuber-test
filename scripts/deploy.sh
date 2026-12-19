@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Развёртывание демо rt-demo: kubectl apply -f k8s/ и ожидание готовности.
+# Развёртывание демо rt-demo: применение манифестов k8s/ (PV — с подстановкой
+# NFS_SERVER/NFS_PATH) и ожидание готовности. Не применяйте k8s/ вручную
+# (kubectl apply -f k8s/), если NFS-сервер и каталог отличаются от значений
+# по умолчанию: PV получит 192.168.122.60:/srv/rt-shared.
 #
 # Запуск (обычный пользователь с доступом kubectl к кластеру):
 #   scripts/deploy.sh
@@ -40,7 +43,8 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
 
 # yaml_total_workers <файл> — значение env TOTAL_WORKERS контейнера launcher
-# Deployment'а rt-launcher (пусто, если не найдено или нет python3/PyYAML).
+# Deployment'а rt-launcher (пусто, если не найдено, нет python3/PyYAML или
+# файл не разбирается как YAML).
 # Разбор YAML целиком: порядок ключей (name/value) и форматирование не важны.
 yaml_total_workers() {
     python3 - "$1" <<'PY' 2>/dev/null || true
@@ -71,7 +75,8 @@ if [ -z "${TOTAL_WORKERS:-}" ]; then
     TOTAL_WORKERS=$(yaml_total_workers "$K8S_DIR/30-launcher.yaml")
     if [ -z "$TOTAL_WORKERS" ]; then
         echo "ПРЕДУПРЕЖДЕНИЕ: не удалось прочитать TOTAL_WORKERS из k8s/30-launcher.yaml" \
-            "(нужны python3 и PyYAML) — жду 30 worker'ов (по умолчанию launcher'а)" >&2
+            "(нет python3/PyYAML, ошибка разбора YAML или значения нет в файле)" \
+            "— жду 30 worker'ов (по умолчанию launcher'а)" >&2
         TOTAL_WORKERS=30
     fi
 fi
@@ -139,7 +144,7 @@ shared_storage() {
         "$K8S_DIR/10-shared-storage.yaml"
 }
 
-say "kubectl apply -f k8s/ (NFS: ${NFS_SERVER}:${NFS_PATH})"
+say "Применение k8s/: PV с подстановкой NFS ${NFS_SERVER}:${NFS_PATH}, остальное как есть"
 storage=$(shared_storage)
 # Проверка, что подстановка сработала (точное сравнение полей, без regex).
 if ! awk -v srv="$NFS_SERVER" -v pth="$NFS_PATH" \

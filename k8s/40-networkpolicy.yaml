@@ -5,7 +5,8 @@
 # ВНИМАНИЕ: CNI этого кластера — flannel (namespace kube-flannel), а flannel
 # NetworkPolicy НЕ применяет. Здесь политика декларативная (defence-in-depth) и
 # начнёт действовать только с CNI, поддерживающим NetworkPolicy (Calico, Cilium,
-# Canal и т. п.). Удаляется вместе с namespace (scripts/teardown.sh).
+# Canal и т. п.). scripts/teardown.sh удаляет её явно (kubectl delete -f
+# k8s/40-networkpolicy.yaml), а также вместе с namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

@@ -111,7 +111,7 @@ flowchart TB
 scripts/build-image.sh          # 1. docker build -t rt-demo:1.0 . и проверка образа
 sudo scripts/setup-nfs.sh       # 2. NFS-сервер (/srv/rt-shared) и nfs-common на узлах (ssh)
 sudo scripts/load-image.sh      # 3. образ в containerd всех узлов (ssh/scp; пароли ssh и sudo)
-scripts/deploy.sh               # 4. kubectl apply -f k8s/ и ожидание bootstrap
+scripts/deploy.sh               # 4. применение k8s/ (PV с NFS_SERVER/NFS_PATH) и ожидание bootstrap
 scripts/demo.sh                 # 5. сценарий демонстрации (DEMO_AUTO=1 — без пауз)
 scripts/teardown.sh             # 6. удаление (--all — также PV)
 ```
@@ -123,6 +123,9 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
   обновления: [docs/deployment.md, раздел 6](docs/deployment.md#6-обновление-образа-и-повторный-деплой).
 - `deploy.sh` ждёт rollout launcher'а, завершения Job `bus-initializer` и создания всех
   Deployment'ов worker'ов. В конце он выводит `kubectl -n rt-system get pods -o wide`.
+- `deploy.sh` применяет PV из `k8s/10-shared-storage.yaml` с подставленными
+  `NFS_SERVER`/`NFS_PATH`. Не применяйте `k8s/` вручную (`kubectl apply -f k8s/`), если
+  NFS-сервер или каталог отличаются от значений по умолчанию (`192.168.122.60:/srv/rt-shared`).
 - Дашборд: <http://192.168.122.60:10080/> (NodePort доступен на любом узле). Страница
   обновляется каждые 3 с и показывает pod'ы, живые worker'ы по heartbeat, последние
   события шины и файлы в `/shared`. Список `/shared` обновляет фоновый поток launcher'а
