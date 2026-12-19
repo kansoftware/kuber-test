@@ -11,7 +11,8 @@
 #   SSH_USER   — пользователь для ssh на узлы (по умолчанию $SUDO_USER, иначе kan)
 #
 # Локальный узел настраивается без ssh. На удалённых узлах выполняется
-# `ssh -t ... sudo apt-get install -y nfs-common` (будут запрошены пароли ssh и sudo).
+# `ssh -t ... sudo apt-get update && sudo apt-get install -y nfs-common`
+# (будут запрошены пароли ssh и sudo).
 # Повторный запуск безопасен: строка экспорта добавляется только один раз.
 set -euo pipefail
 
@@ -42,6 +43,7 @@ run_ssh() { "${AS_USER[@]}" ssh "${SSH_OPTS[@]}" "$@"; }
 LOCAL_HOST="$(hostname -s)"
 
 echo ">>> $LOCAL_HOST: установка nfs-kernel-server и nfs-common"
+apt-get update
 apt-get install -y nfs-kernel-server nfs-common
 
 echo ">>> $LOCAL_HOST: каталог $EXPORT_DIR (права 0777)"
@@ -52,9 +54,13 @@ touch /etc/exports
 if grep -qxF "$EXPORT_LINE" /etc/exports; then
     echo ">>> /etc/exports: строка экспорта уже есть"
 elif grep -qE "^[[:space:]]*${EXPORT_DIR}[[:space:]]" /etc/exports; then
-    echo "ВНИМАНИЕ: $EXPORT_DIR уже экспортируется с другими параметрами:" >&2
-    grep -E "^[[:space:]]*${EXPORT_DIR}[[:space:]]" /etc/exports >&2
-    echo "  Ожидалось: $EXPORT_LINE — исправьте /etc/exports вручную, строка не добавлена." >&2
+    echo "ОШИБКА: $EXPORT_DIR уже экспортируется с другими параметрами." >&2
+    echo "  Сейчас в /etc/exports:" >&2
+    grep -E "^[[:space:]]*${EXPORT_DIR}[[:space:]]" /etc/exports | sed 's/^/    /' >&2
+    echo "  Ожидается:" >&2
+    echo "    $EXPORT_LINE" >&2
+    echo "  Исправьте /etc/exports вручную (замените строку на ожидаемую) и запустите скрипт снова." >&2
+    exit 1
 else
     echo ">>> /etc/exports: добавляю «$EXPORT_LINE»"
     printf '%s\n' "$EXPORT_LINE" >> /etc/exports
@@ -76,7 +82,7 @@ for node in $NODES; do
         continue
     fi
     echo ">>> $node: установка nfs-common (потребуется пароль sudo на $node)"
-    run_ssh -t "$SSH_USER@$node" 'sudo apt-get install -y nfs-common'
+    run_ssh -t "$SSH_USER@$node" 'sudo apt-get update && sudo apt-get install -y nfs-common'
 done
 
 echo

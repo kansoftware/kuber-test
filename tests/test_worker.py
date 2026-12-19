@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import select
 import signal
 import socket
 import tempfile
@@ -265,6 +266,42 @@ class TcpServerTest(WorkerTestBase):
                     data += chunk
             self.assertTrue(data.decode().startswith("RT-SYSTEM-OK: Hello from rt-worker-001 "))
             self.assertTrue(data.endswith(b"\n"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_reply_not_lost_when_client_sends_data(self):
+        """`echo | nc`: клиент шлёт "\\n" до чтения; ответ не должен теряться из-за RST."""
+        self.w.start()
+        expected = self.w.tcp_response().encode("utf-8")
+        srv = wmod.make_tcp_server(self.w, 0, host="127.0.0.1")
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for i in range(30):
+                with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                    s.sendall(b"\n")
+                    # Дать серверу время ответить и (в старой версии) закрыть сокет
+                    # с непрочитанным "\n" -> RST. nc по POLLERR/ECONNRESET теряет
+                    # ответ; Python-recv отдал бы буфер, поэтому проверяем сам RST.
+                    time.sleep(0.01)
+                    p = select.poll()
+                    p.register(s, select.POLLIN | select.POLLERR | select.POLLHUP)
+                    revents = 0
+                    for _fd, ev in p.poll(0):
+                        revents |= ev
+                    self.assertFalse(revents & select.POLLERR, f"RST на итерации {i}")
+                    self.assertEqual(s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR), 0,
+                                     f"ошибка сокета на итерации {i}")
+                    s.shutdown(socket.SHUT_WR)
+                    data = b""
+                    while True:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        data += chunk
+                self.assertEqual(data, expected, f"итерация {i}")
         finally:
             srv.shutdown()
             srv.server_close()

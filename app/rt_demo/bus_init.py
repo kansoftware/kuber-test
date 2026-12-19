@@ -6,6 +6,7 @@
 """
 import logging
 import os
+import signal
 import sys
 import time
 from typing import Callable, Mapping, Optional
@@ -80,6 +81,16 @@ def main(env: Optional[Mapping[str, str]] = None,
     return 0
 
 
+def _on_sigterm(signum, _frame):
+    """PID 1 в pod'е Job: без обработчика SIGTERM игнорируется (ожидание grace period).
+
+    Выходим с кодом 1 — работа не завершена, Job при необходимости перезапустит pod.
+    """
+    log.info("получен сигнал %d, bus-initializer прерван", signum)
+    sys.exit(1)
+
+
 if __name__ == "__main__":
     common.setup_logging("rt_demo.bus_init")
+    signal.signal(signal.SIGTERM, _on_sigterm)
     sys.exit(main())

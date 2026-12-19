@@ -13,6 +13,8 @@
 #                    env TOTAL_WORKERS из k8s/30-launcher.yaml, иначе 30)
 #   LAUNCHER_HOST  — адрес узла для ссылки на дашборд (по умолчанию 192.168.122.60)
 #   JOB_APPEAR_TIMEOUT, JOB_TIMEOUT, WORKERS_TIMEOUT — таймауты ожиданий, с
+#   BOOTSTRAP_GRACE — через сколько секунд без Job bus-initializer вызвать
+#                    POST /api/bootstrap (по умолчанию 20)
 set -euo pipefail
 
 NS=rt-system
@@ -79,10 +81,34 @@ fi
 
 # --- Job bus-initializer --------------------------------------------------------
 say "Ожидание создания Job bus-initializer (launcher создаёт его после запуска redis-bus)"
+# Если launcher уже работал (rollout ничего не перезапустил), а объекты демо были
+# удалены через API (POST /api/teardown), сам он bootstrap не повторит. Поэтому,
+# если Job не появился за BOOTSTRAP_GRACE с, один раз запускаем bootstrap через API
+# (409 — bootstrap уже идёт, это нормально).
+BOOTSTRAP_GRACE="${BOOTSTRAP_GRACE:-20}"
+BOOTSTRAP_URL="http://${LAUNCHER_HOST}:10080/api/bootstrap"
+grace_deadline=$((SECONDS + BOOTSTRAP_GRACE))
+bootstrap_triggered=0
 deadline=$((SECONDS + JOB_APPEAR_TIMEOUT))
 until kubectl -n "$NS" get job bus-initializer >/dev/null 2>&1; do
+    if [ "$bootstrap_triggered" -eq 0 ] && [ "$SECONDS" -ge "$grace_deadline" ]; then
+        bootstrap_triggered=1
+        echo "Job не появился за ${BOOTSTRAP_GRACE} с — запускаю bootstrap: POST $BOOTSTRAP_URL"
+        if command -v curl >/dev/null 2>&1; then
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -m 10 -X POST "$BOOTSTRAP_URL" 2>/dev/null || true)
+            case "$code" in
+                2??) echo "  bootstrap запущен (HTTP $code)" ;;
+                409) echo "  bootstrap уже выполняется (HTTP 409)" ;;
+                *)   echo "  не удалось вызвать API (HTTP '${code:-нет ответа}'); продолжаю ждать" >&2 ;;
+            esac
+        else
+            echo "  curl не найден; выполните вручную: curl -X POST $BOOTSTRAP_URL" >&2
+        fi
+    fi
     if [ "$SECONDS" -ge "$deadline" ]; then
         hint_launcher
+        echo "  Если объекты демо удалялись через API (teardown), запустите bootstrap:" >&2
+        echo "    curl -X POST $BOOTSTRAP_URL" >&2
         die "Job bus-initializer не появился за ${JOB_APPEAR_TIMEOUT} с"
     fi
     sleep 2

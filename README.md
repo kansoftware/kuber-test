@@ -150,6 +150,8 @@ worker'ов. В конце выводит `kubectl -n rt-system get pods -o wide
 >   ```bash
 >   kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080
 >   ```
+>   `--address 0.0.0.0` открывает API (без авторизации) на всех интерфейсах этой машины — так же,
+>   как NodePort; для доступа только с неё самой уберите этот флаг (по умолчанию `127.0.0.1`).
 > - Chrome/Chromium/Edge: запуск с флагом `--explicitly-allowed-ports=10080`;
 > - Firefox: `about:config` → создать строковый параметр
 >   `network.security.ports.banned.override` со значением `10080`.
@@ -258,7 +260,7 @@ Launcher передаёт их worker'ам и Job'у. После изменен�
 | Pod'ы висят в `ContainerCreating`, в `kubectl -n rt-system describe pod <pod>` ошибка `mount failed` / `bad option` / `wrong fs type` | на узле нет `nfs-common` или NFS-сервер не работает. Запустите `sudo scripts/setup-nfs.sh` и проверьте `showmount -e 192.168.122.60` с узла |
 | `ErrImageNeverPull` | образа `rt-demo:1.0` нет в containerd на узле. Выполните `sudo scripts/load-image.sh`; проверка на узле: `sudo ctr -n k8s.io images ls \| grep rt-demo` |
 | PVC `rt-shared` в `Pending` | PV не создан или остался в `Released` после teardown. `kubectl get pv rt-shared-pv`; `deploy.sh` снимает `claimRef` автоматически |
-| Pod'ы в `Pending` с `Insufficient memory` или `OOMKilled` | не хватает памяти. Уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml` (например, до 15) и выполните `kubectl apply -f k8s/30-launcher.yaml`, либо `POST /api/workers {"count":15}` |
+| Pod'ы в `Pending` с `Insufficient memory` или `OOMKilled` | не хватает памяти. Нужны оба шага: 1) уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml` (например, до 15) и выполните `kubectl apply -f k8s/30-launcher.yaml` — иначе после перезапуска launcher'а bootstrap снова создаст 30; 2) выполните `POST /api/workers {"count":15}` — bootstrap только создаёт недостающие worker'ы и не удаляет лишние, их удаляет именно этот вызов |
 | `deploy.sh` долго ждёт Job `bus-initializer` | `kubectl -n rt-system logs deploy/rt-launcher`, `kubectl -n rt-system get pods`. Обычно redis-bus не стал готов из-за образа или памяти |
 | Launcher в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`. Проверьте RBAC (`k8s/20-rbac.yaml`) и env-переменные |
 | `nc` не отвечает | `kubectl -n rt-system get svc`: должны быть `rt-worker-001..003` с NodePort 10001–10003. Порт мог занять другой Service |

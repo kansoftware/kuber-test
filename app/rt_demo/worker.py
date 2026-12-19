@@ -222,6 +222,16 @@ def make_tcp_server(worker: Worker, port: int, host: str = "0.0.0.0") -> sockets
                 self.request.shutdown(socket.SHUT_WR)
             except OSError as exc:
                 log.info("TCP-клиент %s: %s", self.client_address, exc)
+                return
+            # Дочитать вход клиента до EOF (например, "\n" от `echo | nc`):
+            # если закрыть сокет с непрочитанными данными, ядро пошлёт RST
+            # вместо FIN и клиент может потерять уже отправленный ответ.
+            try:
+                self.request.settimeout(2.0)
+                while self.request.recv(4096):
+                    pass
+            except OSError:
+                pass
 
     return _Server((host, port), Handler)
 

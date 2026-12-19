@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import signal
 import sys
 import threading
 import time
@@ -682,8 +683,21 @@ def create_app(launcher: Launcher):
     return app
 
 
+def _on_sigterm(signum, _frame):
+    """SIGTERM -> быстрый выход.
+
+    Launcher работает PID 1 в контейнере: без обработчика SIGTERM игнорируется и pod
+    ждёт terminationGracePeriodSeconds до SIGKILL. Обработчик выполняется в главном
+    потоке, где werkzeug крутит serve_forever (select с шагом 0.5 с); SystemExit
+    прерывает его, finally в main гасит подписчика, остальные потоки — daemon.
+    """
+    log.info("получен сигнал %d, launcher завершается", signum)
+    raise SystemExit(0)
+
+
 def main() -> int:
     common.setup_logging("rt_demo.launcher")
+    signal.signal(signal.SIGTERM, _on_sigterm)
     cfg = Config.from_env()
     k8s = make_k8s(cfg)
     redis_factory = lambda: common.connect_redis(cfg)  # noqa: E731
@@ -694,8 +708,10 @@ def main() -> int:
     launcher.start_bootstrap()
     app = create_app(launcher)
     log.info("HTTP на 0.0.0.0:%d", HTTP_PORT)
-    app.run(host="0.0.0.0", port=HTTP_PORT, threaded=True)
-    stop.set()
+    try:
+        app.run(host="0.0.0.0", port=HTTP_PORT, threaded=True)
+    finally:
+        stop.set()
     return 0
 
 

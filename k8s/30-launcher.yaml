@@ -25,6 +25,8 @@ spec:
         rt-demo/role: launcher
     spec:
       serviceAccountName: rt-launcher
+      # Launcher выходит по SIGTERM сразу; долго ждать незачем.
+      terminationGracePeriodSeconds: 5
       containers:
         - name: launcher
           image: rt-demo:1.0
