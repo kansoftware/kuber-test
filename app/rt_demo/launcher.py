@@ -105,7 +105,7 @@ class BadRequestError(ValueError):
     """Некорректный запрос (HTTP 400)."""
 
 
-class ForbiddenError(PermissionError):
+class ForbiddenError(Exception):
     """Запрос отклонён проверкой CSRF-заголовка (HTTP 403)."""
 
 
@@ -222,18 +222,25 @@ def pod_summary(pod: JsonDict) -> JsonDict:
     }
 
 
-# Неизменяемые поля spec Service'а, назначаемые сервером: при replace их
-# нужно передать как есть, иначе API отвергнет запрос (422).
-SERVICE_KEEP_FIELDS = ("clusterIP", "clusterIPs", "ipFamilies")
+# Поля spec Service'а, назначаемые сервером при создании: при replace их
+# нужно передать как есть, иначе API отвергнет запрос как попытку
+# изменить неизменяемое поле или сочтёт их сброшенными.
+SERVICE_KEEP_FIELDS = (
+    "clusterIP",
+    "clusterIPs",
+    "ipFamilies",
+    "ipFamilyPolicy",
+)
 
 
 def carry_over(body: JsonDict, current: JsonDict) -> JsonDict:
     """Готовит body к replace поверх существующего объекта current.
 
     Возвращает копию body с metadata.resourceVersion из current, а для
-    Service — ещё и spec.clusterIP, clusterIPs и ipFamilies (если они
-    есть в current). Остальное берётся из body целиком, поэтому, например,
-    лишние старые порты Service исчезают. Исходные dict не меняются.
+    Service — ещё и spec.clusterIP, clusterIPs, ipFamilies и
+    ipFamilyPolicy (если они есть в current). Остальное берётся из body
+    целиком, поэтому, например, лишние старые порты Service исчезают.
+    Исходные dict не меняются.
     """
     out = copy.deepcopy(body)
     rv = _meta(current).get("resourceVersion")
@@ -854,9 +861,11 @@ class Launcher:
                 self.sleep(self.cfg.batch_delay_sec)
             self._check_cancel(cancel)
             for i in batch:
+                self._check_cancel(cancel)
                 self.ensure(m.worker_deployment(self.cfg, i))
                 svc = m.worker_service(self.cfg, i)
                 if svc is not None:
+                    self._check_cancel(cancel)
                     self.ensure(svc)
                 created.append(m.worker_name(i))
             log.info(
@@ -1006,12 +1015,20 @@ class Launcher:
             with self._boot_lock:
                 self._boot_cancel = cancel
         try:
+            # start_bootstrap запускает поток уже после выхода из
+            # _boot_lock, поэтому teardown может взвести cancel раньше,
+            # чем поток начнёт работу: проверяем флаг перед каждым
+            # созданием объекта.
+            self._check_cancel(cancel)
             self._set_phase("redis")
+            self._check_cancel(cancel)
             self.ensure(m.redis_deployment(self.cfg))
+            self._check_cancel(cancel)
             self.ensure(m.redis_service(self.cfg))
             self.wait_deployment_ready(m.REDIS_NAME, cancel=cancel)
 
             self._set_phase("bus-init")
+            self._check_cancel(cancel)
             if self.k8s.delete("Job", m.BUS_INIT_NAME):
                 self.wait_gone("Job", m.BUS_INIT_NAME, cancel=cancel)
             self._check_cancel(cancel)
@@ -1120,6 +1137,9 @@ class Launcher:
 
 
 # HTTP-статусы для ошибок бизнес-логики (проверяются без Flask).
+# Тело JSON-ответа 500: без текста исключения (он пишется в лог).
+INTERNAL_ERROR_MESSAGE = "внутренняя ошибка сервера, подробности в логе"
+
 ERROR_STATUS: dict[type[Exception], int] = {
     BadRequestError: 400,
     ForbiddenError: 403,
@@ -1230,8 +1250,10 @@ def create_app(launcher: Launcher) -> Any:
 
     def _internal_error(exc: Exception) -> Any:
         """JSON 500 для непредусмотренных исключений (а не HTML Flask)."""
+        # Текст исключения может раскрыть внутренности — он идёт только
+        # в лог (с traceback), клиенту — фиксированное сообщение.
         log.exception("необработанная ошибка: %s", exc)
-        return jsonify(error=f"внутренняя ошибка: {exc}"), 500
+        return jsonify(error=INTERNAL_ERROR_MESSAGE), 500
 
     app.register_error_handler(HTTPException, _http_error)
     app.register_error_handler(Exception, _internal_error)

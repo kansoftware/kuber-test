@@ -237,6 +237,7 @@ class EnsureTest(unittest.TestCase):
                 "clusterIP": "10.0.0.5",
                 "clusterIPs": ["10.0.0.5"],
                 "ipFamilies": ["IPv4"],
+                "ipFamilyPolicy": "SingleStack",
                 "ports": [{"port": 1}],
             },
         }
@@ -253,6 +254,7 @@ class EnsureTest(unittest.TestCase):
                 "clusterIP": "10.0.0.5",
                 "clusterIPs": ["10.0.0.5"],
                 "ipFamilies": ["IPv4"],
+                "ipFamilyPolicy": "SingleStack",
                 "ports": [{"port": 2}],
             },
         )
@@ -673,6 +675,45 @@ class BootstrapTest(unittest.TestCase):
         la.bootstrap(cancel)
         self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
         self.assertIsNone(la._boot_cancel)
+        # отменённый до начала bootstrap ничего не создаёт (m-1)
+        self.assertFalse([c for c in k8s.calls if c[0] == "create"])
+
+    def test_teardown_before_bootstrap_thread_starts(self) -> None:
+        """Регрессия m-1: teardown до t.start() — bootstrap ничего не создаёт.
+
+        start_bootstrap запускает поток после выхода из _boot_lock;
+        teardown в этот промежуток видит ещё не живой поток и не ждёт
+        его. Поток, стартовавший после teardown, должен сразу
+        остановиться по cancel.
+        """
+        la, k8s, _, _ = make()
+        k8s.status_hook = ready_hook
+        with mock.patch.object(threading.Thread, "start"):
+            self.assertTrue(la.start_bootstrap())
+        thread = la._boot_thread
+        assert thread is not None
+        la.teardown()
+        thread.start()
+        thread.join(5)
+        self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        self.assertFalse([c for c in k8s.calls if c[0] == "create"])
+        self.assertEqual(k8s.names("Deployment"), [])
+
+    def test_cancel_between_workers_stops_creation(self) -> None:
+        """Отмена посреди пачки: следующий worker уже не создаётся."""
+        la, k8s, _, _ = make()
+        cancel = threading.Event()
+
+        def hook(body: JsonDict) -> None:
+            """Взводит cancel при создании первого worker'а."""
+            if body["metadata"]["name"] == m.worker_name(1):
+                cancel.set()
+
+        k8s.create_hook = hook
+        with self.assertRaises(launcher.CancelledError):
+            la.create_workers([1, 2, 3], cancel=cancel)
+        created = [c[2] for c in k8s.calls if c[0] == "create"]
+        self.assertEqual(created, [m.worker_name(1)])
 
     def test_teardown_during_bootstrap_thread(self) -> None:
         """Teardown во время фонового bootstrap отменяет его до Job."""
@@ -851,6 +892,8 @@ class CsrfCheckTest(unittest.TestCase):
         self.assertEqual(
             launcher.http_status(launcher.ForbiddenError("x")), 403
         )
+        # не OSError: обработчики ошибок ввода-вывода его не перехватят
+        self.assertFalse(issubclass(launcher.ForbiddenError, OSError))
 
 
 class StatusTest(unittest.TestCase):

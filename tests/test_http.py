@@ -233,13 +233,21 @@ class HttpTest(unittest.TestCase):
 
     def test_unexpected_error_500_json(self) -> None:
         """Непредусмотренное исключение -> JSON 500, а не HTML Flask."""
-        with mock.patch.object(
-            self.la, "teardown", side_effect=RuntimeError("бум")
+        with (
+            mock.patch.object(
+                self.la, "teardown", side_effect=RuntimeError("бум")
+            ),
+            self.assertLogs("rt_demo.launcher", logging.ERROR) as logs,
         ):
             err = self.assert_json_error(
                 self.call("POST", "/api/teardown", None, CSRF), 500
             )
-        self.assertIn("бум", err)
+        # в логе — текст исключения и traceback
+        self.assertIsNotNone(logs.records[-1].exc_info)
+        self.assertIn("бум", logs.output[-1])
+        # текст исключения не раскрывается клиенту, но пишется в лог
+        self.assertEqual(err, launcher.INTERNAL_ERROR_MESSAGE)
+        self.assertNotIn("бум", err)
         with mock.patch.object(self.la, "status", side_effect=KeyError("k")):
             self.assert_json_error(self.call("GET", "/api/status"), 500)
 
