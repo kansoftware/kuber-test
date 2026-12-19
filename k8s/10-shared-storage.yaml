@@ -1,0 +1,39 @@
+# Общая папка для pod'ов на всех узлах: NFS-экспорт /srv/rt-shared на astra-58550
+# (настраивается scripts/setup-nfs.sh). Статический PV без StorageClass + PVC.
+# PV кластерный: teardown.sh удаляет его только с флагом --all; данные в
+# /srv/rt-shared на сервере NFS сохраняются (persistentVolumeReclaimPolicy: Retain).
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: rt-shared-pv
+  labels:
+    app.kubernetes.io/part-of: rt-demo
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  mountOptions:
+    - hard
+    - nfsvers=4
+  nfs:
+    server: 192.168.122.60
+    path: /srv/rt-shared
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: rt-shared
+  namespace: rt-system
+  labels:
+    app.kubernetes.io/part-of: rt-demo
+spec:
+  accessModes:
+    - ReadWriteMany
+  storageClassName: ""
+  volumeName: rt-shared-pv
+  resources:
+    requests:
+      storage: 1Gi

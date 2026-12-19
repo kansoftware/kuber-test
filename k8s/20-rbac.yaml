@@ -1,0 +1,51 @@
+# Права launcher'а: только в namespace rt-system, только то, что он создаёт и удаляет.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: rt-launcher
+  namespace: rt-system
+  labels:
+    app.kubernetes.io/part-of: rt-demo
+    rt-demo/role: launcher
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: rt-launcher
+  namespace: rt-system
+  labels:
+    app.kubernetes.io/part-of: rt-demo
+    rt-demo/role: launcher
+rules:
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["services"]
+    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: rt-launcher
+  namespace: rt-system
+  labels:
+    app.kubernetes.io/part-of: rt-demo
+    rt-demo/role: launcher
+subjects:
+  - kind: ServiceAccount
+    name: rt-launcher
+    namespace: rt-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: rt-launcher

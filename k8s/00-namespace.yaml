@@ -1,0 +1,7 @@
+# Namespace демо rt-demo. Всё остальное (кроме PV) живёт в нём.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rt-system
+  labels:
+    app.kubernetes.io/part-of: rt-demo

@@ -1,0 +1,99 @@
+# Launcher — основной сервис демо. При старте сам создаёт через Kubernetes API
+# redis-bus, Job bus-initializer и worker'ы rt-worker-NNN.
+# Дашборд и API: http://<любой узел>:10080/
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rt-launcher
+  namespace: rt-system
+  labels:
+    app: rt-launcher
+    app.kubernetes.io/part-of: rt-demo
+    rt-demo/role: launcher
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: rt-launcher
+  template:
+    metadata:
+      labels:
+        app: rt-launcher
+        app.kubernetes.io/part-of: rt-demo
+        rt-demo/role: launcher
+    spec:
+      serviceAccountName: rt-launcher
+      containers:
+        - name: launcher
+          image: rt-demo:1.0
+          imagePullPolicy: Never
+          command: ["python3", "-m", "rt_demo.launcher"]
+          env:
+            - name: NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: IMAGE
+              value: "rt-demo:1.0"
+            - name: TOTAL_WORKERS
+              value: "30"
+            - name: BATCH_SIZE
+              value: "5"
+            - name: BATCH_DELAY_SEC
+              value: "0.5"
+            - name: PORT_WORKERS
+              value: "3"
+            - name: REDIS_HOST
+              value: "redis-bus"
+            - name: SHARED_DIR
+              value: "/shared"
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
+      volumes:
+        - name: shared
+          persistentVolumeClaim:
+            claimName: rt-shared
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rt-launcher
+  namespace: rt-system
+  labels:
+    app: rt-launcher
+    app.kubernetes.io/part-of: rt-demo
+    rt-demo/role: launcher
+spec:
+  type: NodePort
+  selector:
+    app: rt-launcher
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+      nodePort: 10080
