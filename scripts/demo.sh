@@ -9,7 +9,7 @@
 # двух разных узлах → teardown.
 #
 # Переменные:
-#   LAUNCHER_HOST — узел с NodePort launcher'а (по умолчанию 192.168.122.60)
+#   LAUNCHER_HOST — узел с NodePort launcher'а 10080 (по умолчанию 192.168.122.60)
 #   NODE_IP       — узел для nc на NodePort 10001..10003 (по умолчанию 192.168.122.95)
 #   DEMO_AUTO     — 1 = без пауз
 set -euo pipefail
@@ -39,8 +39,11 @@ pause() {
     [ "$DEMO_AUTO" = "1" ] && return 0
     read -r -p "--- Enter — следующий шаг (Ctrl+C — выход) ---" _ || true
 }
+# Изменяющие запросы к API шлют заголовок X-RT-Demo: 1, иначе launcher ответит 403
+# (защита от CSRF, не аутентификация).
 post() {  # post <путь> [json]
-    curl -fsS --max-time 60 -X POST -H 'Content-Type: application/json' -d "${2:-{\}}" "$API$1"
+    curl -fsS --max-time 60 -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' \
+        -d "${2:-{\}}" "$API$1"
     echo
 }
 # live_pods <селектор> — "имя узел фаза" для pod'ов, которые не удаляются
@@ -71,6 +74,8 @@ print("pod'"'"'ов:", len(pods), dict(phases))
 print("worker'"'"'ы по узлам:", dict(nodes))
 sh = s.get("shared") or {}
 print("файлов в", sh.get("dir"), ":", len(sh.get("files") or []))
+if sh.get("available") is False:
+    print("общая папка недоступна:", sh.get("unavailable"))
 if s.get("k8s_error"):
     print("ошибка K8s:", s["k8s_error"])
 '

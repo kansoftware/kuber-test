@@ -8,17 +8,22 @@
 # (у PV persistentVolumeReclaimPolicy: Retain).
 #
 # Порядок:
-#   1. POST /api/teardown — launcher сам удаляет worker'ы, redis-bus, Job
-#      (всё с part-of=rt-demo, кроме себя). При ошибке — то же через kubectl по меткам.
-#   2. kubectl delete launcher, RBAC, PVC rt-shared, namespace rt-system.
+#   1. POST /api/teardown (с заголовком X-RT-Demo: 1) — launcher останавливает
+#      идущий bootstrap (ждёт до 60 с) и удаляет worker'ы, redis-bus, Job (всё с
+#      part-of=rt-demo, кроме себя). Ответ 409 «bootstrap ещё выполняется» —
+#      повтор через 5 с, до TEARDOWN_RETRIES раз. При другой ошибке — то же через
+#      kubectl по меткам.
+#   2. kubectl delete launcher, RBAC, NetworkPolicy, PVC rt-shared, namespace rt-system.
 #   3. ожидание исчезновения pod'ов и namespace.
 #
-# Переменные: LAUNCHER_HOST (по умолчанию 192.168.122.60), WAIT_TIMEOUT (с, по умолчанию 180).
+# Переменные: LAUNCHER_HOST (по умолчанию 192.168.122.60), WAIT_TIMEOUT (с, по умолчанию 180),
+#   TEARDOWN_RETRIES (попыток POST /api/teardown при 409, по умолчанию 3).
 set -euo pipefail
 
 NS=rt-system
 LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-180}"
+TEARDOWN_RETRIES="${TEARDOWN_RETRIES:-3}"
 SELECTOR='app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher'
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,7 +33,7 @@ DELETE_PV=0
 for arg in "$@"; do
     case "$arg" in
         --all) DELETE_PV=1 ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
         *) echo "ОШИБКА: неизвестный аргумент: $arg (допустимо: --all)" >&2; exit 2 ;;
     esac
 done
@@ -39,17 +44,39 @@ command -v kubectl >/dev/null 2>&1 || { echo "ОШИБКА: kubectl не най�
 
 if kubectl get namespace "$NS" >/dev/null 2>&1; then
     say "Удаление объектов демо через launcher: POST /api/teardown"
-    if curl -fsS --max-time 30 -X POST "http://${LAUNCHER_HOST}:10080/api/teardown"; then
+    # Launcher сначала ждёт остановки bootstrap (до 60 с), поэтому таймаут 90 с.
+    # 409 — bootstrap не успел остановиться: повторяем. Заголовок X-RT-Demo: 1
+    # обязателен для изменяющих запросов (иначе 403).
+    body_file=$(mktemp)
+    trap 'rm -f "$body_file"' EXIT
+    attempt=1
+    while :; do
+        code=$(curl -sS -o "$body_file" -w '%{http_code}' --max-time 90 -X POST \
+            -H 'X-RT-Demo: 1' "http://${LAUNCHER_HOST}:10080/api/teardown" || true)
+        cat "$body_file" 2>/dev/null || true
         echo
-    else
-        echo "ПРЕДУПРЕЖДЕНИЕ: launcher недоступен или вернул ошибку — удаляю объекты через kubectl по меткам" >&2
-    fi
+        case "$code" in
+            2??) break ;;
+            409)
+                if [ "$attempt" -lt "$TEARDOWN_RETRIES" ]; then
+                    echo "  bootstrap ещё выполняется (HTTP 409) — повтор через 5 с ($attempt/$TEARDOWN_RETRIES)"
+                    attempt=$((attempt + 1))
+                    sleep 5
+                    continue
+                fi
+                ;;
+        esac
+        echo "ПРЕДУПРЕЖДЕНИЕ: launcher недоступен или вернул ошибку (HTTP '${code:-нет ответа}')" \
+            "— удаляю объекты через kubectl по меткам" >&2
+        break
+    done
     # Подстраховка (и основной путь, если launcher недоступен): повторное
     # удаление по меткам безопасно — уже удалённое просто не найдётся.
     kubectl -n "$NS" delete deploy,svc,job -l "$SELECTOR" --ignore-not-found --wait=false
 
-    say "Удаление launcher'а, RBAC и PVC"
-    kubectl delete -f "$K8S_DIR/30-launcher.yaml" -f "$K8S_DIR/20-rbac.yaml" --ignore-not-found --wait=false
+    say "Удаление launcher'а, RBAC, NetworkPolicy и PVC"
+    kubectl delete -f "$K8S_DIR/30-launcher.yaml" -f "$K8S_DIR/20-rbac.yaml" \
+        -f "$K8S_DIR/40-networkpolicy.yaml" --ignore-not-found --wait=false
     kubectl -n "$NS" delete pvc rt-shared --ignore-not-found --wait=false
 
     say "Ожидание удаления pod'ов (до ${WAIT_TIMEOUT} с)"

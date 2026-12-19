@@ -10,8 +10,15 @@
 #
 # Переменные:
 #   TOTAL_WORKERS  — сколько Deployment'ов worker'ов ждать (по умолчанию значение
-#                    env TOTAL_WORKERS из k8s/30-launcher.yaml, иначе 30)
-#   LAUNCHER_HOST  — адрес узла для ссылки на дашборд (по умолчанию 192.168.122.60)
+#                    env TOTAL_WORKERS контейнера launcher в k8s/30-launcher.yaml,
+#                    разбирается python3 + PyYAML; иначе 30). Целое 0..200.
+#   LAUNCHER_HOST  — адрес узла с NodePort launcher'а: POST /api/bootstrap и
+#                    ссылка на дашборд (по умолчанию 192.168.122.60)
+#   NFS_SERVER     — адрес NFS-сервера для PV rt-shared-pv (по умолчанию 192.168.122.60)
+#   NFS_PATH       — экспортируемый каталог (по умолчанию /srv/rt-shared)
+#                    NFS_SERVER/NFS_PATH подставляются в k8s/10-shared-storage.yaml
+#                    при apply (файл не меняется). spec.nfs у PV неизменяем: чтобы
+#                    сменить сервер, сначала scripts/teardown.sh --all.
 #   JOB_APPEAR_TIMEOUT, JOB_TIMEOUT, WORKERS_TIMEOUT — таймауты ожиданий, с
 #   BOOTSTRAP_GRACE — через сколько секунд без Job bus-initializer вызвать
 #                    POST /api/bootstrap (по умолчанию 20)
@@ -21,17 +28,73 @@ NS=rt-system
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 K8S_DIR="$ROOT/k8s"
 
-# По умолчанию TOTAL_WORKERS берётся из env launcher'а в k8s/30-launcher.yaml.
-yaml_workers=$(awk '/name: TOTAL_WORKERS/ {getline; gsub(/[^0-9]/, ""); print; exit}' \
-    "$K8S_DIR/30-launcher.yaml" 2>/dev/null || true)
-TOTAL_WORKERS="${TOTAL_WORKERS:-${yaml_workers:-30}}"
-LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
-JOB_APPEAR_TIMEOUT="${JOB_APPEAR_TIMEOUT:-180}"
-JOB_TIMEOUT="${JOB_TIMEOUT:-300}"
-WORKERS_TIMEOUT="${WORKERS_TIMEOUT:-300}"
+# Значения NFS в k8s/10-shared-storage.yaml; deploy.sh заменяет именно их.
+NFS_SERVER_DEFAULT=192.168.122.60
+NFS_PATH_DEFAULT=/srv/rt-shared
+# Заголовок, без которого launcher отвечает 403 на изменяющие запросы
+# (защита от CSRF, не аутентификация).
+CSRF_HEADER='X-RT-Demo: 1'
+MAX_WORKERS=200  # rt_demo.config.MAX_WORKERS
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
+
+# yaml_total_workers <файл> — значение env TOTAL_WORKERS контейнера launcher
+# Deployment'а rt-launcher (пусто, если не найдено или нет python3/PyYAML).
+# Разбор YAML целиком: порядок ключей (name/value) и форматирование не важны.
+yaml_total_workers() {
+    python3 - "$1" <<'PY' 2>/dev/null || true
+import sys
+
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as f:
+    docs = list(yaml.safe_load_all(f))
+for doc in docs:
+    if not isinstance(doc, dict) or doc.get("kind") != "Deployment":
+        continue
+    if (doc.get("metadata") or {}).get("name") != "rt-launcher":
+        continue
+    pod = ((doc.get("spec") or {}).get("template") or {}).get("spec") or {}
+    for c in pod.get("containers") or []:
+        if c.get("name") != "launcher":
+            continue
+        for e in c.get("env") or []:
+            if e.get("name") == "TOTAL_WORKERS" and "value" in e:
+                print(str(e["value"]).strip())
+                sys.exit(0)
+PY
+}
+
+# По умолчанию TOTAL_WORKERS берётся из env launcher'а в k8s/30-launcher.yaml.
+if [ -z "${TOTAL_WORKERS:-}" ]; then
+    TOTAL_WORKERS=$(yaml_total_workers "$K8S_DIR/30-launcher.yaml")
+    if [ -z "$TOTAL_WORKERS" ]; then
+        echo "ПРЕДУПРЕЖДЕНИЕ: не удалось прочитать TOTAL_WORKERS из k8s/30-launcher.yaml" \
+            "(нужны python3 и PyYAML) — жду 30 worker'ов (по умолчанию launcher'а)" >&2
+        TOTAL_WORKERS=30
+    fi
+fi
+case "$TOTAL_WORKERS" in
+    ''|*[!0-9]*) die "TOTAL_WORKERS должно быть целым числом 0..$MAX_WORKERS, получено '$TOTAL_WORKERS'" ;;
+esac
+# 10# — без восьмеричного толкования ведущих нулей
+TOTAL_WORKERS=$((10#$TOTAL_WORKERS))
+[ "$TOTAL_WORKERS" -le "$MAX_WORKERS" ] \
+    || die "TOTAL_WORKERS=$TOTAL_WORKERS больше предела $MAX_WORKERS (rt_demo.config.MAX_WORKERS)"
+
+LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
+NFS_SERVER="${NFS_SERVER:-$NFS_SERVER_DEFAULT}"
+NFS_PATH="${NFS_PATH:-$NFS_PATH_DEFAULT}"
+# Проверка формата заодно гарантирует, что в значениях нет символов,
+# особых для sed (| & \ и перевода строки).
+[[ "$NFS_SERVER" =~ ^[A-Za-z0-9.:-]+$ ]] \
+    || die "NFS_SERVER: ожидается IP-адрес или имя узла, получено '$NFS_SERVER'"
+[[ "$NFS_PATH" =~ ^/[A-Za-z0-9._/-]*$ ]] \
+    || die "NFS_PATH: ожидается абсолютный путь из [A-Za-z0-9._/-], получено '$NFS_PATH'"
+JOB_APPEAR_TIMEOUT="${JOB_APPEAR_TIMEOUT:-180}"
+JOB_TIMEOUT="${JOB_TIMEOUT:-300}"
+WORKERS_TIMEOUT="${WORKERS_TIMEOUT:-300}"
 
 hint_launcher() {
     echo "Диагностика:" >&2
@@ -68,10 +131,35 @@ if [ "$pv_phase" = "Released" ]; then
     kubectl patch pv rt-shared-pv --type=merge -p '{"spec":{"claimRef":null}}'
 fi
 
-say "kubectl apply -f k8s/"
-# Сначала namespace: остальные манифесты ссылаются на него.
+# shared_storage — k8s/10-shared-storage.yaml с NFS_SERVER/NFS_PATH вместо
+# значений по умолчанию (заменяются только строки "server:" и "path:" PV).
+shared_storage() {
+    sed -e "s|^\([[:space:]]*server:[[:space:]]*\)${NFS_SERVER_DEFAULT//./\\.}[[:space:]]*\$|\\1${NFS_SERVER}|" \
+        -e "s|^\([[:space:]]*path:[[:space:]]*\)${NFS_PATH_DEFAULT}[[:space:]]*\$|\\1${NFS_PATH}|" \
+        "$K8S_DIR/10-shared-storage.yaml"
+}
+
+say "kubectl apply -f k8s/ (NFS: ${NFS_SERVER}:${NFS_PATH})"
+storage=$(shared_storage)
+# Проверка, что подстановка сработала (точное сравнение полей, без regex).
+if ! awk -v srv="$NFS_SERVER" -v pth="$NFS_PATH" \
+        '$1 == "server:" && $2 == srv {s = 1} $1 == "path:" && $2 == pth {p = 1}
+         END {exit !(s && p)}' <<<"$storage"; then
+    die "не удалось подставить NFS_SERVER/NFS_PATH в k8s/10-shared-storage.yaml
+  (ожидались строки 'server: $NFS_SERVER_DEFAULT' и 'path: $NFS_PATH_DEFAULT')"
+fi
+# Сначала namespace: остальные манифесты ссылаются на него. PV/PVC — через
+# stdin с подстановкой, остальные файлы k8s/ — как есть.
 kubectl apply -f "$K8S_DIR/00-namespace.yaml"
-kubectl apply -f "$K8S_DIR/"
+kubectl apply -f - <<<"$storage"
+rest=()
+for f in "$K8S_DIR"/*.yaml; do
+    case "$(basename "$f")" in
+        00-namespace.yaml|10-shared-storage.yaml) ;;
+        *) rest+=(-f "$f") ;;
+    esac
+done
+kubectl apply "${rest[@]}"
 
 say "Ожидание rollout deploy/rt-launcher"
 if ! kubectl -n "$NS" rollout status deploy/rt-launcher --timeout=180s; then
@@ -95,20 +183,21 @@ until kubectl -n "$NS" get job bus-initializer >/dev/null 2>&1; do
         bootstrap_triggered=1
         echo "Job не появился за ${BOOTSTRAP_GRACE} с — запускаю bootstrap: POST $BOOTSTRAP_URL"
         if command -v curl >/dev/null 2>&1; then
-            code=$(curl -sS -o /dev/null -w '%{http_code}' -m 10 -X POST "$BOOTSTRAP_URL" 2>/dev/null || true)
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -m 10 -X POST -H "$CSRF_HEADER" \
+                "$BOOTSTRAP_URL" 2>/dev/null || true)
             case "$code" in
                 2??) echo "  bootstrap запущен (HTTP $code)" ;;
                 409) echo "  bootstrap уже выполняется (HTTP 409)" ;;
                 *)   echo "  не удалось вызвать API (HTTP '${code:-нет ответа}'); продолжаю ждать" >&2 ;;
             esac
         else
-            echo "  curl не найден; выполните вручную: curl -X POST $BOOTSTRAP_URL" >&2
+            echo "  curl не найден; выполните вручную: curl -X POST -H '$CSRF_HEADER' $BOOTSTRAP_URL" >&2
         fi
     fi
     if [ "$SECONDS" -ge "$deadline" ]; then
         hint_launcher
         echo "  Если объекты демо удалялись через API (teardown), запустите bootstrap:" >&2
-        echo "    curl -X POST $BOOTSTRAP_URL" >&2
+        echo "    curl -X POST -H '$CSRF_HEADER' $BOOTSTRAP_URL" >&2
         die "Job bus-initializer не появился за ${JOB_APPEAR_TIMEOUT} с"
     fi
     sleep 2
