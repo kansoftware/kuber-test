@@ -1,51 +1,50 @@
+"""Модульные тесты rt_demo.bus_init (Job bus-initializer).
+
+Проверяются: ожидание PING шины с повторами и таймаутом (wait_for_bus),
+очистка ключей rt:* с флагом готовности и событием bus-ready (reset_bus),
+подготовка общей папки (prepare_shared) и коды возврата main().
+Redis заменён FakeRedis, время — FakeClock (без реального ожидания).
+"""
+
 import json
 import logging
 import os
 import tempfile
 import unittest
 
-import _path  # noqa: F401
-from fakes import FakeConnectionError, FakeRedis
+import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
+from fakes import FakeClock, FakeConnectionError, FakeRedis
 from rt_demo import bus_init
 
 _RT_LOG = logging.getLogger("rt_demo")
 
 
-def setUpModule():
+def setUpModule() -> None:
+    """Глушит логгер rt_demo на время тестов модуля."""
     # Ожидаемые ошибки (таймаут PING) не засоряют вывод тестов.
     _RT_LOG.addHandler(logging.NullHandler())
     _RT_LOG.propagate = False
 
 
-def tearDownModule():
+def tearDownModule() -> None:
+    """Возвращает логгер rt_demo в исходное состояние."""
     _RT_LOG.handlers[:] = [
         h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)
     ]
     _RT_LOG.propagate = True
 
 
-class FakeClock:
-    def __init__(self):
-        self.now = 0.0
-        self.sleeps = []
-
-    def time(self):
-        return self.now
-
-    def sleep(self, sec):
-        self.sleeps.append(sec)
-        self.now += sec
-
-
 class FlakyRedis(FakeRedis):
     """PING падает первые `fails` раз."""
 
-    def __init__(self, fails):
+    def __init__(self, fails: int) -> None:
+        """Создаёт шину, PING которой падает первые fails раз."""
         super().__init__()
         self.fails = fails
         self.pings = 0
 
-    def ping(self):
+    def ping(self) -> bool:
+        """Считает вызовы и бросает ошибку первые fails раз."""
         self.pings += 1
         if self.pings <= self.fails:
             raise FakeConnectionError("not yet")
@@ -53,7 +52,10 @@ class FlakyRedis(FakeRedis):
 
 
 class WaitForBusTest(unittest.TestCase):
-    def test_returns_after_retries(self):
+    """Ожидание готовности Redis: wait_for_bus()."""
+
+    def test_returns_after_retries(self) -> None:
+        """Повторяет PING с интервалом, пока шина не ответит."""
         r = FlakyRedis(fails=3)
         clock = FakeClock()
         bus_init.wait_for_bus(
@@ -62,7 +64,8 @@ class WaitForBusTest(unittest.TestCase):
         self.assertEqual(r.pings, 4)
         self.assertEqual(clock.sleeps, [2, 2, 2])
 
-    def test_timeout_raises(self):
+    def test_timeout_raises(self) -> None:
+        """Бросает TimeoutError, если шина не ответила за timeout."""
         r = FakeRedis()
         r.down = True
         clock = FakeClock()
@@ -73,14 +76,18 @@ class WaitForBusTest(unittest.TestCase):
         self.assertGreaterEqual(clock.now, 120)
         self.assertLessEqual(clock.now, 122)
 
-    def test_immediate_success_no_sleep(self):
+    def test_immediate_success_no_sleep(self) -> None:
+        """Не спит, если шина ответила с первого раза."""
         clock = FakeClock()
         bus_init.wait_for_bus(FakeRedis(), sleep=clock.sleep, clock=clock.time)
         self.assertEqual(clock.sleeps, [])
 
 
 class ResetBusTest(unittest.TestCase):
-    def test_deletes_rt_keys_sets_ready_publishes(self):
+    """Сброс шины: reset_bus()."""
+
+    def test_deletes_rt_keys_sets_ready_publishes(self) -> None:
+        """Удаляет только rt:*, ставит rt:bus:ready и публикует bus-ready."""
         r = FakeRedis()
         r.set("rt:hb:rt-worker-001", "1")
         r.sadd("rt:workers", "rt-worker-001")
@@ -98,7 +105,10 @@ class ResetBusTest(unittest.TestCase):
 
 
 class PrepareSharedTest(unittest.TestCase):
-    def test_creates_dirs_and_log_line(self):
+    """Подготовка общей папки: prepare_shared()."""
+
+    def test_creates_dirs_and_log_line(self) -> None:
+        """Создаёт workers/ и пишет строку в events.log."""
         with tempfile.TemporaryDirectory() as d:
             bus_init.prepare_shared(d, pod="bi-1", node="n1")
             self.assertTrue(os.path.isdir(os.path.join(d, "workers")))
@@ -109,7 +119,8 @@ class PrepareSharedTest(unittest.TestCase):
             self.assertIn("pod=bi-1", lines[0])
             self.assertIn("node=n1", lines[0])
 
-    def test_idempotent_appends(self):
+    def test_idempotent_appends(self) -> None:
+        """Повторный запуск дописывает строку, не затирая файл."""
         with tempfile.TemporaryDirectory() as d:
             os.makedirs(os.path.join(d, "workers"))
             with open(os.path.join(d, "events.log"), "w") as f:
@@ -122,10 +133,14 @@ class PrepareSharedTest(unittest.TestCase):
 
 
 class MainTest(unittest.TestCase):
-    def _env(self, d):
+    """Точка входа bus-initializer: main()."""
+
+    def _env(self, d: str) -> dict[str, str]:
+        """Возвращает окружение контейнера с общей папкой d."""
         return {"SHARED_DIR": d, "POD_NAME": "bi-1", "NODE_NAME": "n1"}
 
-    def test_main_success(self):
+    def test_main_success(self) -> None:
+        """При доступной шине чистит rt:*, готовит папку, код 0."""
         r = FakeRedis()
         r.set("rt:old", "x")
         with tempfile.TemporaryDirectory() as d:
@@ -135,7 +150,8 @@ class MainTest(unittest.TestCase):
         self.assertIsNone(r.get("rt:old"))
         self.assertEqual(r.get("rt:bus:ready"), "1")
 
-    def test_main_timeout_exit_1(self):
+    def test_main_timeout_exit_1(self) -> None:
+        """Без шины по таймауту — код 1, общая папка не трогается."""
         r = FakeRedis()
         r.down = True
         clock = FakeClock()

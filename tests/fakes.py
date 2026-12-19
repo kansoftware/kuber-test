@@ -1,23 +1,67 @@
-"""Минимальный in-memory заменитель redis.Redis(decode_responses=True) для тестов.
+"""In-memory заменители Redis и Kubernetes API для модульных тестов.
 
-Поддерживает только то, что использует rt_demo: ping, set(ex=), get, sadd, srem,
-smembers, scard, hset(mapping=), hgetall, delete, scan_iter(match=), keys,
-publish (сообщения записываются в .published) и простой pubsub().
+``FakeRedis`` — минимальная замена ``redis.Redis(decode_responses=True)``.
+Поддерживает только то, что использует rt_demo: ping, set(ex=), get, sadd,
+srem, smembers, scard, hset(mapping=), hgetall, delete, scan_iter(match=),
+keys, publish (сообщения записываются в ``.published``) и простой
+pubsub(). Структурно совместим с протоколом ``rt_demo.common.RedisLike``.
+Флаг ``down=True`` имитирует недоступную шину: любой вызов бросает
+``FakeConnectionError``.
 
-Флаг `down=True` имитирует недоступную шину: любой вызов бросает FakeConnectionError.
+``FakeClock`` — управляемые часы (sleep/time) без реального ожидания.
+
+``FakeK8s`` — замена ``rt_demo.launcher.K8sOps`` (протокол
+``rt_demo.launcher.K8sClient``): хранит объекты в словаре и записывает
+все вызовы в ``.calls``.
 """
 
 import collections
 import fnmatch
 import threading
 import time
+from collections.abc import Callable, Iterator, Mapping
+from typing import Any
+
+# Манифест / объект Kubernetes в виде JSON-словаря.
+JsonDict = dict[str, Any]
+# Ключ объекта в FakeK8s: (kind, name).
+ObjKey = tuple[str, str]
+# Хук изменения status при n-м get: (kind, name, obj, n).
+StatusHook = Callable[[str, str, JsonDict, int], object]
+# Псевдонимы нужны внутри классов, где методы set/list заслоняют
+# встроенные типы с теми же именами.
+StrSet = set[str]
+StrList = list[str]
+JsonList = list[JsonDict]
+
+
+class FakeClock:
+    """Управляемые часы: sleep() не ждёт, а сдвигает текущее время.
+
+    Передаётся в код вместо time.sleep / time.monotonic; запрошенные
+    паузы копятся в ``sleeps``.
+    """
+
+    def __init__(self) -> None:
+        """Создаёт часы с временем 0.0 и пустым журналом пауз."""
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def time(self) -> float:
+        """Возвращает текущее «время» в секундах."""
+        return self.now
+
+    def sleep(self, sec: float) -> None:
+        """Записывает паузу и мгновенно сдвигает время на sec секунд."""
+        self.sleeps.append(sec)
+        self.now += sec
 
 
 class FakeConnectionError(Exception):
-    pass
+    """Ошибка соединения, которую бросает FakeRedis в режиме ``down``."""
 
 
-def _s(value):
+def _s(value: object) -> str:
     """Приводит значение к str, как redis-py с decode_responses=True."""
     if isinstance(value, bytes):
         return value.decode()
@@ -25,14 +69,27 @@ def _s(value):
 
 
 class FakePubSub:
-    def __init__(self, redis, ignore_subscribe_messages=False):
+    """Подписка FakeRedis (совместима с ``rt_demo.common.PubSubLike``).
+
+    Сообщения складываются во внутреннюю очередь и выдаются get_message().
+    """
+
+    def __init__(
+        self, redis: "FakeRedis", ignore_subscribe_messages: bool = False
+    ) -> None:
+        """Создаёт подписку на шине ``redis``.
+
+        Аргументы: ignore_subscribe_messages — не класть в очередь
+        служебные сообщения о подписке (как в redis-py).
+        """
         self._redis = redis
         self._ignore = ignore_subscribe_messages
-        self._queue = collections.deque()
-        self.channels = set()
+        self._queue: collections.deque[dict[str, Any]] = collections.deque()
+        self.channels: set[str] = set()
         self.closed = False
 
-    def subscribe(self, *channels):
+    def subscribe(self, *channels: str | bytes) -> None:
+        """Подписывается на каналы и регистрируется у FakeRedis."""
         self._redis._check()
         for ch in channels:
             self.channels.add(_s(ch))
@@ -43,22 +100,24 @@ class FakePubSub:
                     {"type": "subscribe", "channel": _s(ch), "data": 1}
                 )
 
-    def get_message(self, timeout=0.0):
+    def get_message(self, timeout: float = 0.0) -> dict[str, Any] | None:
+        """Возвращает очередное сообщение или None, если очередь пуста."""
         self._redis._check()
         if self._queue:
             return self._queue.popleft()
         if timeout:
-            time.sleep(
-                min(timeout, 0.01)
-            )  # как настоящий клиент: не крутимся вхолостую
+            # Как настоящий клиент: не крутимся вхолостую.
+            time.sleep(min(timeout, 0.01))
         return None
 
-    def _deliver(self, channel, message):
+    def _deliver(self, channel: str, message: str) -> None:
+        """Кладёт опубликованное сообщение в очередь подписки."""
         self._queue.append(
             {"type": "message", "channel": channel, "data": message}
         )
 
-    def close(self):
+    def close(self) -> None:
+        """Закрывает подписку и отписывается от всех каналов."""
         self.closed = True
         with self._redis._lock:
             for ch in self.channels:
@@ -68,68 +127,95 @@ class FakePubSub:
 
 
 class FakeRedis:
-    def __init__(self):
+    """In-memory заменитель ``redis.Redis(decode_responses=True)``.
+
+    Хранит строки, множества и хэши в словарях; публикации пишет
+    в ``published`` и доставляет активным подпискам FakePubSub.
+    """
+
+    def __init__(self) -> None:
+        """Создаёт пустую доступную шину."""
         self.down = False
-        self.data = {}  # str -> str
-        self.sets = {}  # str -> set
-        self.hashes = {}  # str -> dict
-        self.expiry = {}  # str -> seconds (ex=)
-        self.published = []  # [(channel, message)]
-        self._subscribers = {}
+        self.data: dict[str, str] = {}
+        self.sets: dict[str, set[str]] = {}
+        self.hashes: dict[str, dict[str, str]] = {}
+        # Ключ -> TTL в секундах (аргумент ex= команды SET).
+        self.expiry: dict[str, int] = {}
+        # Журнал публикаций: [(channel, message)].
+        self.published: list[tuple[str, str]] = []
+        self._subscribers: dict[str, list[FakePubSub]] = {}
         self._lock = threading.Lock()
 
-    def _check(self):
+    def _check(self) -> None:
+        """Бросает FakeConnectionError, если шина «упала» (down=True)."""
         if self.down:
             raise FakeConnectionError("fake redis is down")
 
-    # --- базовые
-    def ping(self):
+    # --- базовые команды
+    def ping(self) -> bool:
+        """Проверяет соединение (PING)."""
         self._check()
         return True
 
-    def set(self, name, value, ex=None):
+    def set(
+        self, name: str | bytes, value: object, ex: int | None = None
+    ) -> bool:
+        """Записывает строку (SET); ex — TTL в секундах."""
         self._check()
         with self._lock:
-            name = _s(name)
-            self.data[name] = _s(value)
+            key = _s(name)
+            self.data[key] = _s(value)
             if ex is not None:
-                self.expiry[name] = ex
+                self.expiry[key] = ex
             else:
-                self.expiry.pop(name, None)
+                self.expiry.pop(key, None)
         return True
 
-    def get(self, name):
+    def get(self, name: str | bytes) -> str | None:
+        """Возвращает строковое значение ключа или None (GET)."""
         self._check()
         return self.data.get(_s(name))
 
-    def delete(self, *names):
+    def delete(self, *names: str | bytes) -> int:
+        """Удаляет ключи любых типов (DEL); возвращает число удалённых."""
         self._check()
         n = 0
         with self._lock:
-            for name in names:
-                name = _s(name)
-                for store in (self.data, self.sets, self.hashes):
+            for raw in names:
+                name = _s(raw)
+                stores: tuple[dict[str, Any], ...] = (
+                    self.data,
+                    self.sets,
+                    self.hashes,
+                )
+                for store in stores:
                     if name in store:
                         del store[name]
                         n += 1
                 self.expiry.pop(name, None)
         return n
 
-    def _all_keys(self):
+    def _all_keys(self) -> StrSet:
+        """Возвращает множество всех существующих ключей."""
         return set(self.data) | set(self.sets) | set(self.hashes)
 
-    def keys(self, pattern="*"):
+    def keys(self, pattern: str = "*") -> StrList:
+        """Возвращает отсортированные ключи по glob-шаблону (KEYS)."""
         self._check()
         return sorted(
             k for k in self._all_keys() if fnmatch.fnmatchcase(k, pattern)
         )
 
-    def scan_iter(self, match=None, count=None):
+    def scan_iter(
+        self, match: str | None = None, count: int | None = None
+    ) -> Iterator[str]:
+        """Итерирует ключи по шаблону (SCAN); count игнорируется."""
         self._check()
         return iter(self.keys(match or "*"))
 
     # --- множества
-    def sadd(self, name, *values):
+    def sadd(self, name: str | bytes, *values: object) -> int:
+        """Добавляет элементы в множество; возвращает число новых (SADD)."""
         self._check()
         with self._lock:
             s = self.sets.setdefault(_s(name), set())
@@ -137,7 +223,8 @@ class FakeRedis:
             s.update(_s(v) for v in values)
             return len(s) - before
 
-    def srem(self, name, *values):
+    def srem(self, name: str | bytes, *values: object) -> int:
+        """Удаляет элементы из множества; пустое множество удаляется."""
         self._check()
         with self._lock:
             s = self.sets.get(_s(name), set())
@@ -150,50 +237,62 @@ class FakeRedis:
                 self.sets.pop(_s(name), None)
             return n
 
-    def smembers(self, name):
+    def smembers(self, name: str | bytes) -> StrSet:
+        """Возвращает копию множества (SMEMBERS)."""
         self._check()
         return set(self.sets.get(_s(name), set()))
 
-    def scard(self, name):
+    def scard(self, name: str | bytes) -> int:
+        """Возвращает размер множества (SCARD)."""
         self._check()
         return len(self.sets.get(_s(name), set()))
 
     # --- хэши
-    def hset(self, name, key=None, value=None, mapping=None):
+    def hset(
+        self,
+        name: str | bytes,
+        key: str | bytes | None = None,
+        value: object = None,
+        mapping: Mapping[str, object] | None = None,
+    ) -> int:
+        """Записывает поля хэша (HSET); возвращает число новых полей."""
         self._check()
         with self._lock:
             h = self.hashes.setdefault(_s(name), {})
             added = 0
-            items = dict(mapping or {})
+            items: dict[str, object] = dict(mapping or {})
             if key is not None:
-                items[key] = value
+                items[_s(key)] = value
             for k, v in items.items():
                 if _s(k) not in h:
                     added += 1
                 h[_s(k)] = _s(v)
             return added
 
-    def hgetall(self, name):
+    def hgetall(self, name: str | bytes) -> dict[str, str]:
+        """Возвращает копию хэша (HGETALL)."""
         self._check()
         return dict(self.hashes.get(_s(name), {}))
 
     # --- pub/sub
-    def publish(self, channel, message):
+    def publish(self, channel: str | bytes, message: object) -> int:
+        """Публикует сообщение; возвращает число получателей (PUBLISH)."""
         self._check()
-        channel, message = _s(channel), _s(message)
-        self.published.append((channel, message))
+        ch, msg = _s(channel), _s(message)
+        self.published.append((ch, msg))
         with self._lock:
-            subs = list(self._subscribers.get(channel, []))
+            subs = list(self._subscribers.get(ch, []))
         for sub in subs:
-            sub._deliver(channel, message)
+            sub._deliver(ch, msg)
         return len(subs)
 
-    def pubsub(self, ignore_subscribe_messages=False):
+    def pubsub(self, ignore_subscribe_messages: bool = False) -> FakePubSub:
+        """Создаёт объект подписки FakePubSub."""
         self._check()
         return FakePubSub(self, ignore_subscribe_messages)
 
-    def flushall(self):
-        """Имитация рестарта Redis без персистентности: все данные пропадают."""
+    def flushall(self) -> bool:
+        """Имитация рестарта Redis без персистентности: данные пропадают."""
         with self._lock:
             self.data.clear()
             self.sets.clear()
@@ -201,8 +300,8 @@ class FakeRedis:
             self.expiry.clear()
         return True
 
-    def close(self):
-        pass
+    def close(self) -> None:
+        """Закрывает соединение (в фейке ничего не делает)."""
 
 
 # --- Kubernetes -------------------------------------------------------------
@@ -212,28 +311,39 @@ class FakeK8s:
     """In-memory заменитель rt_demo.launcher.K8sOps.
 
     Хранит объекты как dict по (kind, name), записывает вызовы в .calls,
-    create существующего -> K8sApiError(409), get/delete отсутствующего -> None/False.
-    `status_hook(kind, name, obj, n)` позволяет менять status при n-м get (имитация
-    готовности Deployment'а / завершения Job). `lingering[(kind, name)] = k` —
-    объект остаётся видимым ещё k вызовов get после delete.
+    create существующего -> K8sApiError(409), get/delete отсутствующего ->
+    None/False. ``status_hook(kind, name, obj, n)`` позволяет менять status
+    при n-м get (имитация готовности Deployment'а / завершения Job).
+    ``lingering[(kind, name)] = k`` — объект остаётся видимым ещё k вызовов
+    get после delete.
     """
 
-    def __init__(self, error_cls):
+    def __init__(self, error_cls: Callable[[int, str], Exception]) -> None:
+        """Создаёт пустой «кластер».
+
+        Аргументы: error_cls — класс ошибки API (обычно
+        ``launcher.K8sApiError``), конструируется как ``error_cls(status,
+        reason)``.
+        """
         self.error_cls = error_cls
-        self.objects = {}
-        self.calls = []
-        self.get_counts = {}
-        self.status_hook = None
-        self.lingering = {}
-        self.fail_create = {}  # (kind, name) -> status, create бросает ошибку
+        self.objects: dict[ObjKey, JsonDict] = {}
+        # Журнал вызовов: ("create", kind, name), ("list", kind, selector)…
+        self.calls: list[tuple[str, str, str | None]] = []
+        self.get_counts: dict[ObjKey, int] = {}
+        self.status_hook: StatusHook | None = None
+        self.lingering: dict[ObjKey, int] = {}
+        # (kind, name) -> HTTP-статус: create бросает ошибку с этим статусом.
+        self.fail_create: dict[ObjKey, int] = {}
 
     @staticmethod
-    def _key(body):
+    def _key(body: JsonDict) -> ObjKey:
+        """Возвращает ключ (kind, name) манифеста."""
         return body["kind"], body["metadata"]["name"]
 
-    def create(self, body):
+    def create(self, body: JsonDict) -> JsonDict:
+        """Создаёт объект; 409, если он уже существует."""
         key = self._key(body)
-        self.calls.append(("create",) + key)
+        self.calls.append(("create", *key))
         if key in self.fail_create:
             raise self.error_cls(self.fail_create[key], "boom")
         if key in self.objects:
@@ -243,9 +353,10 @@ class FakeK8s:
         self.objects[key] = obj
         return obj
 
-    def replace(self, body):
+    def replace(self, body: JsonDict) -> JsonDict:
+        """Заменяет объект целиком, сохраняя status; 404, если его нет."""
         key = self._key(body)
-        self.calls.append(("replace",) + key)
+        self.calls.append(("replace", *key))
         if key not in self.objects:
             raise self.error_cls(404, "NotFound")
         self.objects[key] = dict(
@@ -253,9 +364,10 @@ class FakeK8s:
         )
         return self.objects[key]
 
-    def patch(self, body):
+    def patch(self, body: JsonDict) -> JsonDict:
+        """Обновляет поля объекта (кроме status); 404, если его нет."""
         key = self._key(body)
-        self.calls.append(("patch",) + key)
+        self.calls.append(("patch", *key))
         if key not in self.objects:
             raise self.error_cls(404, "NotFound")
         self.objects[key].update(
@@ -263,9 +375,10 @@ class FakeK8s:
         )
         return self.objects[key]
 
-    def get(self, kind, name):
+    def get(self, kind: str, name: str) -> JsonDict | None:
+        """Возвращает объект или None; вызывает status_hook при наличии."""
         key = (kind, name)
-        self.calls.append(("get",) + key)
+        self.calls.append(("get", *key))
         n = self.get_counts[key] = self.get_counts.get(key, 0) + 1
         if self.lingering.get(key, 0) > 0:
             self.lingering[key] -= 1
@@ -275,12 +388,14 @@ class FakeK8s:
             self.status_hook(kind, name, obj, n)
         return obj
 
-    def delete(self, kind, name):
+    def delete(self, kind: str, name: str) -> bool:
+        """Удаляет объект; возвращает False, если его не было."""
         key = (kind, name)
-        self.calls.append(("delete",) + key)
+        self.calls.append(("delete", *key))
         return self.objects.pop(key, None) is not None
 
-    def list(self, kind, selector=None):
+    def list(self, kind: str, selector: str | None = None) -> JsonList:
+        """Возвращает объекты вида kind, подходящие под label selector."""
         self.calls.append(("list", kind, selector))
         out = []
         for (k, _name), obj in sorted(self.objects.items()):
@@ -290,12 +405,17 @@ class FakeK8s:
                 out.append(obj)
         return out
 
-    def names(self, kind):
+    def names(self, kind: str) -> StrList:
+        """Возвращает отсортированные имена объектов вида kind."""
         return sorted(n for k, n in self.objects if k == kind)
 
 
-def _matches(labels, selector):
-    """Поддержка селекторов вида a=b,c!=d (как TEARDOWN_SELECTOR/WORKER_SELECTOR)."""
+def _matches(labels: Mapping[str, str], selector: str | None) -> bool:
+    """Проверяет метки по селектору вида ``a=b,c!=d``.
+
+    Поддерживаются только равенство и неравенство — этого достаточно для
+    TEARDOWN_SELECTOR / WORKER_SELECTOR; пустой селектор подходит всем.
+    """
     if not selector:
         return True
     for part in selector.split(","):

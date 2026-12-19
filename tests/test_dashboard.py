@@ -1,12 +1,21 @@
-import unittest
+"""Модульные тесты rt_demo.dashboard.render (HTML-панель launcher'а).
 
-import _path  # noqa: F401
+Проверяются наличие ключевых элементов страницы (автообновление, поды,
+worker'ы, события, кнопки API), экранирование всех значений status
+(защита от XSS) и отображение пустого status.
+"""
+
+import unittest
+from typing import Any
+
+import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
 from rt_demo import dashboard
 
 EVIL = '<script>alert("x")</script>'
 
 
-def sample(**over):
+def sample(**over: Any) -> dict[str, Any]:
+    """Возвращает образцовый status launcher'а; over заменяет поля."""
     st = {
         "namespace": "rt-system",
         "bootstrap": {
@@ -58,7 +67,10 @@ def sample(**over):
 
 
 class DashboardTest(unittest.TestCase):
-    def test_basic_content(self):
+    """HTML-страница панели: dashboard.render()."""
+
+    def test_basic_content(self) -> None:
+        """Страница содержит автообновление, поды, worker'ов и события."""
         html = dashboard.render(sample())
         self.assertIn(
             '<noscript><meta http-equiv="refresh" content="3"></noscript>',
@@ -83,7 +95,8 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn('data-pod="rt-launcher-x"', html)
         self.assertIn('data-pod="rt-worker-001-abc"', html)
 
-    def test_escaping(self):
+    def test_escaping(self) -> None:
+        """Все значения из status экранируются (нет XSS)."""
         st = sample(
             namespace=EVIL,
             bus=EVIL,
@@ -120,7 +133,8 @@ class DashboardTest(unittest.TestCase):
         self.assertNotIn('alert("x")', html)
         self.assertIn("&lt;script&gt;", html)
 
-    def test_empty_status(self):
+    def test_empty_status(self) -> None:
+        """Пустой status отображается как «нет данных»."""
         html = dashboard.render({})
         self.assertIn("нет данных", html)
 

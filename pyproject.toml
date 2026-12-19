@@ -39,9 +39,3 @@ mypy_path = "app:tests"
 strict = true
 # redis, kubernetes и flask на хосте не установлены (ленивый импорт).
 ignore_missing_imports = true
-
-[[tool.mypy.overrides]]
-# Тесты: аннотации обязательны, но без строгих проверок generic'ов фейков.
-module = ["test_*", "fakes", "_path"]
-disallow_any_generics = false
-warn_return_any = false

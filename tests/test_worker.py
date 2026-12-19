@@ -1,3 +1,12 @@
+"""Модульные тесты rt_demo.worker (под-worker стенда).
+
+Проверяются: разбор команд шины, регистрация и heartbeat в Redis,
+перерегистрация после очистки шины, команды ping/touch и слушатель
+rt:commands, TCP-ответ и сервер, остановка, основной цикл run(),
+обработка SIGTERM в main() и чтение параметров из окружения.
+Redis заменён FakeRedis, общая папка — временным каталогом.
+"""
+
 import json
 import logging
 import os
@@ -8,29 +17,34 @@ import tempfile
 import threading
 import time
 import unittest
+from typing import Any
 
-import _path  # noqa: F401
+import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
 from fakes import FakeRedis
+from rt_demo import common
 from rt_demo import worker as wmod
 
 _RT_LOG = logging.getLogger("rt_demo")
 
 
-def setUpModule():
+def setUpModule() -> None:
+    """Глушит логгер rt_demo на время тестов модуля (assertLogs работает)."""
     # Ожидаемые предупреждения (шина down) не засоряют вывод тестов;
     # assertLogs при этом продолжает работать.
     _RT_LOG.addHandler(logging.NullHandler())
     _RT_LOG.propagate = False
 
 
-def tearDownModule():
+def tearDownModule() -> None:
+    """Возвращает логгер rt_demo в исходное состояние."""
     _RT_LOG.handlers[:] = [
         h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)
     ]
     _RT_LOG.propagate = True
 
 
-def events(r, type_=None):
+def events(r: FakeRedis, type_: str | None = None) -> list[dict[str, Any]]:
+    """Возвращает события rt:events из FakeRedis (фильтр по type_)."""
     out = [json.loads(m) for ch, m in r.published if ch == "rt:events"]
     if type_:
         out = [e for e in out if e["type"] == type_]
@@ -38,7 +52,10 @@ def events(r, type_=None):
 
 
 class WorkerTestBase(unittest.TestCase):
-    def setUp(self):
+    """Общая заготовка: Worker rt-worker-001 на FakeRedis и временной папке."""
+
+    def setUp(self) -> None:
+        """Создаёт временную общую папку, FakeRedis и Worker."""
         self._tmp = tempfile.TemporaryDirectory()
         self.shared = self._tmp.name
         self.r = FakeRedis()
@@ -50,24 +67,31 @@ class WorkerTestBase(unittest.TestCase):
             redis=self.r,
         )
 
-    def tearDown(self):
+    def tearDown(self) -> None:
+        """Удаляет временную общую папку."""
         self._tmp.cleanup()
 
-    def read(self, *parts):
+    def read(self, *parts: str) -> list[str]:
+        """Возвращает строки файла из общей папки (путь из частей parts)."""
         with open(os.path.join(self.shared, *parts), encoding="utf-8") as f:
             return f.read().splitlines()
 
 
 class ParseCommandTest(unittest.TestCase):
-    def test_json(self):
+    """Разбор команд шины: parse_command()."""
+
+    def test_json(self) -> None:
+        """JSON {"cmd": ...} (str и bytes) даёт имя команды."""
         self.assertEqual(wmod.parse_command('{"cmd": "ping"}'), "ping")
         self.assertEqual(wmod.parse_command(b'{"cmd": "touch"}'), "touch")
 
-    def test_plain(self):
+    def test_plain(self) -> None:
+        """Голая строка команды принимается без пробелов по краям."""
         self.assertEqual(wmod.parse_command("ping"), "ping")
         self.assertEqual(wmod.parse_command(" touch \n"), "touch")
 
-    def test_unknown(self):
+    def test_unknown(self) -> None:
+        """Неизвестные, нестроковые и некорректные команды дают None."""
         self.assertIsNone(wmod.parse_command('{"cmd": "rm -rf"}'))
         self.assertIsNone(wmod.parse_command("hello"))
         self.assertIsNone(wmod.parse_command('{"x": 1}'))
@@ -76,7 +100,10 @@ class ParseCommandTest(unittest.TestCase):
 
 
 class StartTest(WorkerTestBase):
-    def test_register(self):
+    """Запуск worker'а: start()."""
+
+    def test_register(self) -> None:
+        """start() регистрирует worker'а, публикует started и пишет лог."""
         self.assertTrue(self.w.start())
         self.assertEqual(self.r.smembers("rt:workers"), {"rt-worker-001"})
         h = self.r.hgetall("rt:worker:rt-worker-001")
@@ -95,7 +122,8 @@ class StartTest(WorkerTestBase):
             self.assertIn(part, lines[0])
         self.assertTrue(os.path.isdir(os.path.join(self.shared, "workers")))
 
-    def test_start_bus_down_then_registers_on_heartbeat(self):
+    def test_start_bus_down_then_registers_on_heartbeat(self) -> None:
+        """Без шины start() пишет лог, а регистрация проходит на heartbeat."""
         self.r.down = True
         self.assertFalse(self.w.start())
         self.assertEqual(
@@ -114,11 +142,16 @@ class StartTest(WorkerTestBase):
 
 
 class HeartbeatTest(WorkerTestBase):
-    def test_heartbeat(self):
+    """Периодический heartbeat()."""
+
+    def test_heartbeat(self) -> None:
+        """Метод heartbeat пишет rt:hb с TTL 15 с и строку в лог worker'а."""
         self.w.start()
         self.w.heartbeat()
         self.w.heartbeat()
-        ts = float(self.r.get("rt:hb:rt-worker-001"))
+        raw = self.r.get("rt:hb:rt-worker-001")
+        assert raw is not None, "heartbeat-ключ не записан"
+        ts = float(raw)
         self.assertAlmostEqual(ts, time.time(), delta=5)
         self.assertEqual(self.r.expiry["rt:hb:rt-worker-001"], 15)
         lines = self.read("workers", "rt-worker-001.log")
@@ -126,7 +159,8 @@ class HeartbeatTest(WorkerTestBase):
         self.assertIn("heartbeat", lines[0])
         self.assertIn("pod=pod-a", lines[0])
 
-    def test_heartbeat_survives_bus_down(self):
+    def test_heartbeat_survives_bus_down(self) -> None:
+        """Метод heartbeat без шины не бросает и всё равно пишет лог."""
         self.w.start()
         self.r.down = True
         self.w.heartbeat()  # не бросает
@@ -134,9 +168,13 @@ class HeartbeatTest(WorkerTestBase):
 
 
 class ReRegisterTest(WorkerTestBase):
-    """I1: после удаления rt:* (повторный bus-initializer / рестарт Redis) worker возвращается."""
+    """I1: worker перерегистрируется после очистки rt:* на шине.
 
-    def test_reregister_after_wipe(self):
+    Очистка происходит при повторном bus-initializer или рестарте Redis.
+    """
+
+    def test_reregister_after_wipe(self) -> None:
+        """После flushall heartbeat заново регистрирует worker'а."""
         self.w.start()
         self.w.heartbeat()
         self.r.flushall()
@@ -151,7 +189,8 @@ class ReRegisterTest(WorkerTestBase):
             len(events(self.r, "started")), 2
         )  # появление снова видно на шине
 
-    def test_reregister_after_rt_keys_deleted_by_bus_init(self):
+    def test_reregister_after_rt_keys_deleted_by_bus_init(self) -> None:
+        """После reset_bus() heartbeat заново регистрирует worker'а."""
         from rt_demo import bus_init
 
         self.w.start()
@@ -160,7 +199,8 @@ class ReRegisterTest(WorkerTestBase):
         self.assertEqual(self.r.scard("rt:workers"), 1)
         self.assertIn("pod", self.r.hgetall("rt:worker:rt-worker-001"))
 
-    def test_reregister_after_outage_and_wipe(self):
+    def test_reregister_after_outage_and_wipe(self) -> None:
+        """После сбоя шины и очистки worker регистрируется снова."""
         self.w.start()
         self.r.down = True
         self.w.heartbeat()
@@ -170,13 +210,15 @@ class ReRegisterTest(WorkerTestBase):
         self.w.heartbeat()
         self.assertEqual(self.r.smembers("rt:workers"), {"rt-worker-001"})
 
-    def test_no_duplicate_started_while_registered(self):
+    def test_no_duplicate_started_while_registered(self) -> None:
+        """Пока регистрация жива, started не публикуется повторно."""
         self.w.start()
         for _ in range(3):
             self.w.heartbeat()
         self.assertEqual(len(events(self.r, "started")), 1)
 
-    def test_started_field_stable(self):
+    def test_started_field_stable(self) -> None:
+        """Поле started в хэше не меняется при перерегистрации."""
         self.w.start()
         first = self.r.hgetall("rt:worker:rt-worker-001")["started"]
         self.r.flushall()
@@ -187,7 +229,10 @@ class ReRegisterTest(WorkerTestBase):
 
 
 class CommandTest(WorkerTestBase):
-    def test_ping(self):
+    """Обработка команд шины и слушатель rt:commands."""
+
+    def test_ping(self) -> None:
+        """Команда ping публикует pong с именем worker'а и узлом."""
         self.w.start()
         self.w.handle_command('{"cmd": "ping"}')
         pong = events(self.r, "pong")
@@ -195,7 +240,8 @@ class CommandTest(WorkerTestBase):
         self.assertEqual(pong[0]["worker"], "rt-worker-001")
         self.assertEqual(pong[0]["node"], "node-1")
 
-    def test_touch(self):
+    def test_touch(self) -> None:
+        """Команда touch создаёт файл .touch и публикует touched."""
         self.w.start()
         self.w.handle_command("touch")
         path = os.path.join(self.shared, "workers", "rt-worker-001.touch")
@@ -204,13 +250,15 @@ class CommandTest(WorkerTestBase):
             self.assertIn("pod=pod-a", f.read())
         self.assertEqual(len(events(self.r, "touched")), 1)
 
-    def test_unknown_ignored(self):
+    def test_unknown_ignored(self) -> None:
+        """Неизвестная команда ничего не публикует."""
         self.w.start()
         n = len(self.r.published)
         self.w.handle_command('{"cmd": "explode"}')
         self.assertEqual(len(self.r.published), n)
 
-    def test_listener_thread(self):
+    def test_listener_thread(self) -> None:
+        """Слушатель rt:commands выполняет ping из канала."""
         self.w.start()
         stop = threading.Event()
         t = threading.Thread(
@@ -231,7 +279,8 @@ class CommandTest(WorkerTestBase):
         self.assertFalse(t.is_alive())
         self.assertEqual(len(events(self.r, "pong")), 1)
 
-    def test_listener_reconnects(self):
+    def test_listener_reconnects(self) -> None:
+        """Слушатель переподключается после недоступности шины."""
         self.w.retry_sec = 0.05
         self.r.down = True
         stop = threading.Event()
@@ -256,16 +305,21 @@ class CommandTest(WorkerTestBase):
 
 
 class StatusTest(WorkerTestBase):
-    def test_response_ok(self):
+    """Текст TCP-ответа worker'а: tcp_response()."""
+
+    def test_response_ok(self) -> None:
+        """Ответ содержит pod, node, bus=ok и число файлов папки."""
         self.w.start()
         self.w.heartbeat()
         self.w.handle_command("touch")
         self.assertEqual(
             self.w.tcp_response(),
-            "RT-SYSTEM-OK: Hello from rt-worker-001 pod=pod-a node=node-1 bus=ok shared_files=2\n",
+            "RT-SYSTEM-OK: Hello from rt-worker-001 pod=pod-a node=node-1"
+            " bus=ok shared_files=2\n",
         )
 
-    def test_response_down_no_dir(self):
+    def test_response_down_no_dir(self) -> None:
+        """Без шины и папки ответ: bus=down, shared_files=0."""
         r = FakeRedis()
         r.down = True
         w = wmod.Worker(
@@ -277,12 +331,16 @@ class StatusTest(WorkerTestBase):
         )
         self.assertEqual(
             w.tcp_response(),
-            "RT-SYSTEM-OK: Hello from w pod=p node=n bus=down shared_files=0\n",
+            "RT-SYSTEM-OK: Hello from w pod=p node=n bus=down"
+            " shared_files=0\n",
         )
 
 
 class TcpServerTest(WorkerTestBase):
-    def test_responds_on_connect(self):
+    """TCP-сервер worker'а: make_tcp_server()."""
+
+    def test_responds_on_connect(self) -> None:
+        """Сервер отдаёт строку статуса сразу при подключении."""
         self.w.start()
         srv = wmod.make_tcp_server(self.w, 0, host="127.0.0.1")
         port = srv.server_address[1]
@@ -306,8 +364,11 @@ class TcpServerTest(WorkerTestBase):
             srv.shutdown()
             srv.server_close()
 
-    def test_reply_not_lost_when_client_sends_data(self):
-        """`echo | nc`: клиент шлёт "\\n" до чтения; ответ не должен теряться из-за RST."""
+    def test_reply_not_lost_when_client_sends_data(self) -> None:
+        r"""Ответ не теряется, если клиент шлёт "\n" до чтения (`echo | nc`).
+
+        Иначе сервер закрыл бы сокет с непрочитанными данными -> RST.
+        """
         self.w.start()
         expected = self.w.tcp_response().encode("utf-8")
         srv = wmod.make_tcp_server(self.w, 0, host="127.0.0.1")
@@ -320,9 +381,10 @@ class TcpServerTest(WorkerTestBase):
                     ("127.0.0.1", port), timeout=3
                 ) as s:
                     s.sendall(b"\n")
-                    # Дать серверу время ответить и (в старой версии) закрыть сокет
-                    # с непрочитанным "\n" -> RST. nc по POLLERR/ECONNRESET теряет
-                    # ответ; Python-recv отдал бы буфер, поэтому проверяем сам RST.
+                    # Дать серверу время ответить и (в старой версии)
+                    # закрыть сокет с непрочитанным "\n" -> RST. nc по
+                    # POLLERR/ECONNRESET теряет ответ; Python-recv отдал бы
+                    # буфер, поэтому проверяем сам RST.
                     time.sleep(0.01)
                     p = select.poll()
                     p.register(
@@ -353,7 +415,10 @@ class TcpServerTest(WorkerTestBase):
 
 
 class ShutdownTest(WorkerTestBase):
-    def test_shutdown(self):
+    """Остановка worker'а: shutdown()."""
+
+    def test_shutdown(self) -> None:
+        """Метод shutdown снимает регистрацию, шлёт stopping, пишет лог."""
         self.w.start()
         self.w.heartbeat()
         self.w.shutdown()
@@ -366,7 +431,8 @@ class ShutdownTest(WorkerTestBase):
         self.assertEqual(len(lines), 2)
         self.assertIn("stopping", lines[1])
 
-    def test_shutdown_bus_down(self):
+    def test_shutdown_bus_down(self) -> None:
+        """Метод shutdown без шины не бросает и пишет stopping в лог."""
         self.w.start()
         self.r.down = True
         self.w.shutdown()  # не бросает
@@ -374,7 +440,10 @@ class ShutdownTest(WorkerTestBase):
 
 
 class RunTest(WorkerTestBase):
-    def test_run_until_stop(self):
+    """Основной цикл worker'а: run()."""
+
+    def test_run_until_stop(self) -> None:
+        """Функция run шлёт heartbeat до stop и затем корректно завершается."""
         stop = threading.Event()
         self.w.heartbeat_sec = 0.02
         t = threading.Thread(
@@ -394,15 +463,19 @@ class RunTest(WorkerTestBase):
 
 
 class SignalTest(unittest.TestCase):
-    """M1: обработчик сигнала не вызывает stop.set() синхронно в главном потоке."""
+    """M1: обработчик сигнала не зовёт stop.set() синхронно в main-потоке."""
 
-    def test_sigterm_stops_main(self):
+    def test_sigterm_stops_main(self) -> None:
+        """SIGTERM останавливает main() через stop-событие, код 0."""
         from unittest import mock
 
-        captured = {}
+        captured: dict[str, threading.Event] = {}
         stop_seen = threading.Event()
 
-        def fake_run(worker, stop, port):
+        def fake_run(
+            worker: wmod.Worker, stop: threading.Event, port: int
+        ) -> None:
+            """Подменяет run(): шлёт себе SIGTERM и ждёт stop."""
             captured["stop"] = stop
             os.kill(os.getpid(), signal.SIGTERM)
             self.assertTrue(stop.wait(2))
@@ -414,7 +487,8 @@ class SignalTest(unittest.TestCase):
             with (
                 tempfile.TemporaryDirectory() as d,
                 mock.patch.object(wmod, "run", fake_run),
-                mock.patch.object(wmod.common, "setup_logging"),
+                # wmod.common — тот же объект модуля, что rt_demo.common.
+                mock.patch.object(common, "setup_logging"),
                 mock.patch.object(
                     wmod,
                     "worker_from_env",
@@ -432,7 +506,10 @@ class SignalTest(unittest.TestCase):
 
 
 class FromEnvTest(unittest.TestCase):
-    def test_env(self):
+    """Создание worker'а из окружения: worker_from_env()."""
+
+    def test_env(self) -> None:
+        """Имя, порт, pod, node и папка берутся из окружения."""
         r = FakeRedis()
         w, port = wmod.worker_from_env(
             {
@@ -450,7 +527,8 @@ class FromEnvTest(unittest.TestCase):
         )
         self.assertEqual(port, 10002)
 
-    def test_defaults(self):
+    def test_defaults(self) -> None:
+        """Пустое окружение: порт 0, pod «-», непустое имя."""
         w, port = wmod.worker_from_env(
             {}, redis_factory=lambda cfg: FakeRedis()
         )
@@ -458,7 +536,8 @@ class FromEnvTest(unittest.TestCase):
         self.assertEqual(w.pod, "-")
         self.assertTrue(w.name)
 
-    def test_bad_port(self):
+    def test_bad_port(self) -> None:
+        """Нечисловой LISTEN_PORT -> ValueError."""
         with self.assertRaises(ValueError):
             wmod.worker_from_env(
                 {"LISTEN_PORT": "abc"}, redis_factory=lambda cfg: FakeRedis()

@@ -1,31 +1,54 @@
+"""Модульные тесты rt_demo.manifests (манифесты Kubernetes как dict).
+
+Проверяются общие свойства всех объектов (namespace, метки, селекторы,
+образ, сериализация в JSON), манифесты шины redis-bus, Job
+bus-initializer, Deployment'ов worker'ов и их NodePort-Service'ов,
+а также применение параметров Config.
+"""
+
 import json
 import sys
 import unittest
 
-import _path  # noqa: F401
+import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
 from rt_demo import manifests as m
 from rt_demo.config import Config
+from rt_demo.manifests import Manifest
 
 CFG = Config()
 PART_OF = "app.kubernetes.io/part-of"
 ROLE = "rt-demo/role"
 
 
-def pod_spec(obj):
-    return obj["spec"]["template"]["spec"]
+def pod_spec(obj: Manifest) -> Manifest:
+    """Возвращает spec шаблона пода Deployment'а / Job'а."""
+    spec: Manifest = obj["spec"]["template"]["spec"]
+    return spec
 
 
-def container(obj):
+def container(obj: Manifest) -> Manifest:
+    """Возвращает единственный контейнер пода (проверяет, что он один)."""
     containers = pod_spec(obj)["containers"]
     assert len(containers) == 1
-    return containers[0]
+    first: Manifest = containers[0]
+    return first
 
 
-def env_map(c):
+def env_map(c: Manifest) -> dict[str, Manifest]:
+    """Возвращает env контейнера как словарь имя -> элемент env."""
     return {e["name"]: e for e in c.get("env", [])}
 
 
-def all_objects(cfg=CFG):
+def service(cfg: Config, i: int) -> Manifest:
+    """Возвращает Service worker'а i; падает, если его быть не должно."""
+    svc = m.worker_service(cfg, i)
+    if svc is None:
+        raise AssertionError(f"нет Service для worker'а {i}")
+    return svc
+
+
+def all_objects(cfg: Config = CFG) -> list[Manifest]:
+    """Возвращает все манифесты стенда для конфигурации cfg."""
     objs = [m.redis_deployment(cfg), m.redis_service(cfg), m.bus_init_job(cfg)]
     for i in range(1, cfg.total_workers + 1):
         objs.append(m.worker_deployment(cfg, i))
@@ -36,14 +59,19 @@ def all_objects(cfg=CFG):
 
 
 class GeneralTest(unittest.TestCase):
-    def test_no_kubernetes_import(self):
+    """Общие свойства всех манифестов."""
+
+    def test_no_kubernetes_import(self) -> None:
+        """Модуль manifests не импортирует пакет kubernetes."""
         self.assertNotIn("kubernetes", sys.modules)
 
-    def test_json_serializable(self):
+    def test_json_serializable(self) -> None:
+        """Все манифесты сериализуются в JSON."""
         for obj in all_objects():
             json.dumps(obj)
 
-    def test_namespace_and_labels_on_all_objects(self):
+    def test_namespace_and_labels_on_all_objects(self) -> None:
+        """У каждого объекта namespace rt-system и метки part-of/role."""
         for obj in all_objects():
             with self.subTest(name=obj["metadata"]["name"], kind=obj["kind"]):
                 md = obj["metadata"]
@@ -53,7 +81,8 @@ class GeneralTest(unittest.TestCase):
                     md["labels"][ROLE], ("bus", "bus-init", "worker")
                 )
 
-    def test_pod_templates_labels(self):
+    def test_pod_templates_labels(self) -> None:
+        """Метки шаблона пода совпадают с метками объекта."""
         for obj in all_objects():
             if obj["kind"] not in ("Deployment", "Job"):
                 continue
@@ -63,7 +92,8 @@ class GeneralTest(unittest.TestCase):
                 self.assertEqual(labels[PART_OF], "rt-demo")
                 self.assertEqual(labels[ROLE], obj["metadata"]["labels"][ROLE])
 
-    def test_deployment_selector_is_app_name(self):
+    def test_deployment_selector_is_app_name(self) -> None:
+        """Selector Deployment'а — app=<имя>, replicas=1."""
         for obj in all_objects():
             if obj["kind"] != "Deployment":
                 continue
@@ -74,7 +104,8 @@ class GeneralTest(unittest.TestCase):
                 )
                 self.assertEqual(obj["spec"]["replicas"], 1)
 
-    def test_image_pull_policy_never_everywhere(self):
+    def test_image_pull_policy_never_everywhere(self) -> None:
+        """Везде образ rt-demo:1.0 с imagePullPolicy Never."""
         for obj in all_objects():
             if obj["kind"] not in ("Deployment", "Job"):
                 continue
@@ -83,7 +114,8 @@ class GeneralTest(unittest.TestCase):
                     self.assertEqual(c["imagePullPolicy"], "Never")
                     self.assertEqual(c["image"], "rt-demo:1.0")
 
-    def test_env_values_are_strings(self):
+    def test_env_values_are_strings(self) -> None:
+        """Значения env заданы строками."""
         for obj in all_objects():
             if obj["kind"] not in ("Deployment", "Job"):
                 continue
@@ -91,7 +123,8 @@ class GeneralTest(unittest.TestCase):
                 if "value" in e:
                     self.assertIsInstance(e["value"], str, e["name"])
 
-    def test_labels_helper(self):
+    def test_labels_helper(self) -> None:
+        """labels() и TEARDOWN_SELECTOR дают ожидаемые метки/селектор."""
         self.assertEqual(
             m.labels("x", "worker"),
             {"app": "x", PART_OF: "rt-demo", ROLE: "worker"},
@@ -103,7 +136,10 @@ class GeneralTest(unittest.TestCase):
 
 
 class RedisTest(unittest.TestCase):
-    def test_deployment(self):
+    """Манифесты шины redis-bus."""
+
+    def test_deployment(self) -> None:
+        """Deployment redis-bus: redis-server без сохранения, probe PING."""
         d = m.redis_deployment(CFG)
         self.assertEqual(d["apiVersion"], "apps/v1")
         self.assertEqual(d["kind"], "Deployment")
@@ -126,7 +162,8 @@ class RedisTest(unittest.TestCase):
         )
         self.assertEqual(c["ports"][0]["containerPort"], 6379)
 
-    def test_service(self):
+    def test_service(self) -> None:
+        """Service redis-bus: ClusterIP на порту 6379."""
         s = m.redis_service(CFG)
         self.assertEqual(s["apiVersion"], "v1")
         self.assertEqual(s["kind"], "Service")
@@ -138,7 +175,10 @@ class RedisTest(unittest.TestCase):
 
 
 class BusInitJobTest(unittest.TestCase):
-    def test_job(self):
+    """Манифест Job bus-initializer."""
+
+    def test_job(self) -> None:
+        """Job: backoffLimit 6, OnFailure, bus_init, env шины и папки."""
         j = m.bus_init_job(CFG)
         self.assertEqual(j["apiVersion"], "batch/v1")
         self.assertEqual(j["kind"], "Job")
@@ -153,12 +193,16 @@ class BusInitJobTest(unittest.TestCase):
         self.assertEqual(env["REDIS_PORT"]["value"], "6379")
         self.assertEqual(env["SHARED_DIR"]["value"], "/shared")
 
-    def test_job_mounts_pvc(self):
+    def test_job_mounts_pvc(self) -> None:
+        """Job монтирует PVC rt-shared в /shared."""
         j = m.bus_init_job(CFG)
         self.assert_pvc_mounted(self, j, "rt-shared", "/shared")
 
     @staticmethod
-    def assert_pvc_mounted(tc, obj, claim, path):
+    def assert_pvc_mounted(
+        tc: unittest.TestCase, obj: Manifest, claim: str, path: str
+    ) -> None:
+        """Проверяет, что под obj монтирует PVC claim в path."""
         vols = {v["name"]: v for v in pod_spec(obj)["volumes"]}
         mounts = container(obj)["volumeMounts"]
         tc.assertEqual(len(mounts), 1)
@@ -168,14 +212,18 @@ class BusInitJobTest(unittest.TestCase):
 
 
 class WorkerTest(unittest.TestCase):
-    def test_worker_name(self):
+    """Манифест Deployment'а worker'а."""
+
+    def test_worker_name(self) -> None:
+        """worker_name() даёт rt-worker-NNN и отвергает 0."""
         self.assertEqual(m.worker_name(1), "rt-worker-001")
         self.assertEqual(m.worker_name(30), "rt-worker-030")
         self.assertEqual(m.worker_name(123), "rt-worker-123")
         with self.assertRaises(ValueError):
             m.worker_name(0)
 
-    def test_deployment_basics(self):
+    def test_deployment_basics(self) -> None:
+        """Deployment worker'а: имя, роль и команда запуска."""
         d = m.worker_deployment(CFG, 7)
         self.assertEqual(d["kind"], "Deployment")
         self.assertEqual(d["metadata"]["name"], "rt-worker-007")
@@ -183,7 +231,8 @@ class WorkerTest(unittest.TestCase):
         c = container(d)
         self.assertEqual(c["command"], ["python3", "-m", "rt_demo.worker"])
 
-    def test_env_and_downward_api(self):
+    def test_env_and_downward_api(self) -> None:
+        """Env worker'а: имя, порт, шина, pod/node через Downward API."""
         env = env_map(container(m.worker_deployment(CFG, 2)))
         self.assertEqual(env["WORKER_NAME"]["value"], "rt-worker-002")
         self.assertEqual(env["LISTEN_PORT"]["value"], "10002")
@@ -199,17 +248,20 @@ class WorkerTest(unittest.TestCase):
             "spec.nodeName",
         )
 
-    def test_listen_port_zero_for_non_port_workers(self):
+    def test_listen_port_zero_for_non_port_workers(self) -> None:
+        """Worker без NodePort слушает порт 0 и не объявляет ports."""
         c = container(m.worker_deployment(CFG, 4))
         self.assertEqual(env_map(c)["LISTEN_PORT"]["value"], "0")
         self.assertFalse(c.get("ports"))
 
-    def test_container_port_for_port_workers(self):
+    def test_container_port_for_port_workers(self) -> None:
+        """Первые worker'ы объявляют containerPort base_port + i."""
         for i in (1, 2, 3):
             c = container(m.worker_deployment(CFG, i))
             self.assertEqual(c["ports"][0]["containerPort"], 10000 + i)
 
-    def test_resources(self):
+    def test_resources(self) -> None:
+        """Ресурсы worker'а: requests 10m/32Mi, limit 128Mi."""
         c = container(m.worker_deployment(CFG, 1))
         self.assertEqual(
             c["resources"],
@@ -219,7 +271,8 @@ class WorkerTest(unittest.TestCase):
             },
         )
 
-    def test_tolerations(self):
+    def test_tolerations(self) -> None:
+        """Tolerations not-ready/unreachable: NoExecute, 10 с."""
         tol = pod_spec(m.worker_deployment(CFG, 5))["tolerations"]
         self.assertEqual(
             sorted(t["key"] for t in tol),
@@ -230,17 +283,21 @@ class WorkerTest(unittest.TestCase):
             self.assertEqual(t["effect"], "NoExecute")
             self.assertEqual(t["tolerationSeconds"], 10)
 
-    def test_worker_mounts_pvc(self):
+    def test_worker_mounts_pvc(self) -> None:
+        """Worker монтирует PVC rt-shared в /shared."""
         BusInitJobTest.assert_pvc_mounted(
             self, m.worker_deployment(CFG, 9), "rt-shared", "/shared"
         )
 
 
 class WorkerServiceTest(unittest.TestCase):
-    def test_nodeports_only_first_three(self):
+    """Манифест NodePort-Service'а worker'а."""
+
+    def test_nodeports_only_first_three(self) -> None:
+        """Service с NodePort 10000 + i есть только у первых трёх."""
         for i in (1, 2, 3):
-            s = m.worker_service(CFG, i)
-            self.assertIsNotNone(s)
+            self.assertIsNotNone(m.worker_service(CFG, i))
+            s = service(CFG, i)
             self.assertEqual(s["metadata"]["name"], m.worker_name(i))
             self.assertEqual(s["spec"]["type"], "NodePort")
             self.assertEqual(s["spec"]["selector"], {"app": m.worker_name(i)})
@@ -251,14 +308,16 @@ class WorkerServiceTest(unittest.TestCase):
         for i in (4, 5, 30):
             self.assertIsNone(m.worker_service(CFG, i))
 
-    def test_port_workers_from_config(self):
+    def test_port_workers_from_config(self) -> None:
+        """Число worker'ов с Service берётся из port_workers."""
         cfg = Config(port_workers=1)
         self.assertIsNotNone(m.worker_service(cfg, 1))
         self.assertIsNone(m.worker_service(cfg, 2))
         env = env_map(container(m.worker_deployment(cfg, 2)))
         self.assertEqual(env["LISTEN_PORT"]["value"], "0")
 
-    def test_custom_config_propagates(self):
+    def test_custom_config_propagates(self) -> None:
+        """Namespace, образ, PVC и base_port берутся из Config."""
         cfg = Config(
             namespace="ns2",
             image="img:2",
@@ -271,7 +330,7 @@ class WorkerServiceTest(unittest.TestCase):
         self.assertEqual(container(d)["image"], "img:2")
         BusInitJobTest.assert_pvc_mounted(self, d, "pvc2", "/data")
         self.assertEqual(
-            m.worker_service(cfg, 1)["spec"]["ports"][0]["nodePort"], 12001
+            service(cfg, 1)["spec"]["ports"][0]["nodePort"], 12001
         )
 
 
