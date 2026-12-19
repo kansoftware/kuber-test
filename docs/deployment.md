@@ -240,23 +240,29 @@ sudo scripts/load-image.sh
 `rt-demo:1.0` нет в docker, выходит с подсказкой запустить `build-image.sh`.
 Шаги:
 
-1. Локальный узел: `docker save rt-demo:1.0 | ctr -n k8s.io images import -`.
-   Затем проверяет, что образ появился (`ctr -n k8s.io images ls -q | grep rt-demo`).
+Все вызовы `ctr` идут с явным сокетом `--address $CONTAINERD_ADDRESS`
+(по умолчанию `/run/containerd/containerd.sock` — его использует kubelet на всех
+узлах кластера). Без него `ctr` из пакета k3s (установлен, например, на
+astra-worker1) ищет `/run/k3s/containerd/containerd.sock` и падает с ошибкой
+`cannot access socket /run/k3s/containerd/containerd.sock`.
+
+1. Локальный узел: проверяет, что сокет существует, затем
+   `docker save rt-demo:1.0 | ctr --address … -n k8s.io images import -`
+   и проверяет, что образ появился (`ctr … images ls -q | grep rt-demo`).
 2. Если есть удалённые узлы, сохраняет образ во временный файл
    (`docker save -o …/rt-demo-image.tar`).
 3. Для каждого удалённого узла:
    - `scp` файла в `<узел>:/tmp/rt-demo-image.tar`;
-   - `ssh -t … "sudo ctr -n k8s.io images import /tmp/rt-demo-image.tar && rm -f /tmp/rt-demo-image.tar"`.
-4. Проверка: `ctr -n k8s.io images ls | grep rt-demo` локально и на каждом
-   удалённом узле через `ssh -t … sudo …`.
+   - один вызов `ssh -t … "sudo sh -c '…'"`: проверка сокета, `ctr --address …
+     -n k8s.io images import /tmp/rt-demo-image.tar`, удаление архива (в любом
+     случае) и проверка `ctr … images ls | grep rt-demo`.
 
 Образ передаётся файлом, а не через pipe (`docker save | ssh node sudo ctr import -`):
 при запросе пароля sudo stdin был бы занят образом.
 
 **Запросы при выполнении** для каждого удалённого узла: пароль SSH (если нет
-ключей; ControlMaster держит соединение 120 с) и **пароль sudo на узле**. sudo
-вызывается в двух разных ssh-сессиях (импорт и проверка), поэтому пароль sudo
-может запрашиваться дважды. Повторные запросы пароля — это нормально.
+ключей; ControlMaster держит соединение 120 с) и **пароль sudo на узле** — один
+раз на узел.
 
 Переменные:
 
@@ -266,6 +272,7 @@ sudo scripts/load-image.sh
 | `NODES` | `astra-worker1 astra-worker2` | удалённые узлы |
 | `SSH_USER` | `$SUDO_USER`, иначе `kan` | пользователь ssh/scp |
 | `REMOTE_TAR` | `/tmp/rt-demo-image.tar` | временный файл на удалённом узле |
+| `CONTAINERD_ADDRESS` | `/run/containerd/containerd.sock` | сокет containerd kubelet'а (на всех узлах одинаковый) |
 
 Повторный запуск безопасен: `ctr import` перезаписывает образ.
 
@@ -573,8 +580,8 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
 `deploy.sh` сам снимет старую привязку (`claimRef`).
 
 Образ `rt-demo:1.0` в containerd узлов не удаляется. Удалить его можно на
-каждом узле командой `sudo ctr -n k8s.io images rm docker.io/library/rt-demo:1.0`
-(точное имя см. в `sudo ctr -n k8s.io images ls | grep rt-demo`). NFS-сервер и
+каждом узле командой `sudo ctr --address /run/containerd/containerd.sock -n k8s.io images rm docker.io/library/rt-demo:1.0`
+(точное имя см. в `sudo ctr --address /run/containerd/containerd.sock -n k8s.io images ls | grep rt-demo`). NFS-сервер и
 строка в `/etc/exports` также остаются.
 
 Удаление только объектов демо без удаления launcher'а: кнопка «Teardown» на
@@ -605,7 +612,8 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli SUBSCRIBE rt:events   # 
 | `deploy.sh`: «namespace rt-system ещё удаляется (Terminating)» | Предыдущий teardown не завершился. Выполните `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
 | Ошибка создания Service: `provided port is not in the valid range` | Диапазон NodePort кластера не включает 10001–10003/10080. Нужен `--service-node-port-range=10000-20000` у kube-apiserver |
 | Ошибка создания Service: `provided port is already allocated` | NodePort занят другим Service. Найдите его: `kubectl get svc -A \| grep -E '1000[1-3]\|10080'` |
-| Pod'ы в `ErrImageNeverPull` | Образа `rt-demo:1.0` нет в containerd на узле. Выполните `sudo scripts/load-image.sh`. Проверка на узле: `sudo ctr -n k8s.io images ls \| grep rt-demo` |
+| Pod'ы в `ErrImageNeverPull` | Образа `rt-demo:1.0` нет в containerd на узле. Выполните `sudo scripts/load-image.sh`. Проверка на узле: `sudo ctr --address /run/containerd/containerd.sock -n k8s.io images ls \| grep rt-demo` |
+| `load-image.sh`: `cannot access socket /run/k3s/containerd/containerd.sock` | На узле `ctr` из пакета k3s ищет чужой сокет. Скрипт передаёт `--address $CONTAINERD_ADDRESS` (по умолчанию `/run/containerd/containerd.sock`); если kubelet использует другой сокет — задайте его: `sudo CONTAINERD_ADDRESS=… scripts/load-image.sh` |
 | Pod'ы висят в `ContainerCreating`, в `describe pod` ошибка `mount failed` / `bad option` / `wrong fs type` | На узле нет `nfs-common` или NFS-сервер не работает. Запустите `sudo scripts/setup-nfs.sh` и проверьте с узла `showmount -e 192.168.122.60` |
 | PVC `rt-shared` в `Pending` | PV не создан или остался в `Released`. Проверьте `kubectl get pv rt-shared-pv`. `deploy.sh` снимает `claimRef` автоматически, вручную: `kubectl patch pv rt-shared-pv --type=merge -p '{"spec":{"claimRef":null}}'` |
 | Pod'ы в `Pending` с `Insufficient memory` или `OOMKilled` | Не хватает памяти. Нужны оба шага: 1) уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml` (например, до 15) и выполните `kubectl apply -f k8s/30-launcher.yaml`, иначе после перезапуска launcher'а bootstrap снова создаст 30; 2) выполните `POST /api/workers {"count":15}`: bootstrap не удаляет лишних worker'ов, их удаляет только этот вызов |

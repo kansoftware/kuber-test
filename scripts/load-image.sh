@@ -8,6 +8,10 @@
 #   IMAGE     — образ docker (по умолчанию rt-demo:1.0)
 #   NODES     — удалённые узлы (по умолчанию "astra-worker1 astra-worker2")
 #   SSH_USER  — пользователь для ssh/scp на узлы (по умолчанию $SUDO_USER, иначе kan)
+#   CONTAINERD_ADDRESS — сокет containerd, который использует kubelet
+#               (по умолчанию /run/containerd/containerd.sock). Адрес задаётся
+#               явно: ctr из пакета k3s по умолчанию ищет /run/k3s/containerd/...
+#               и импортировал бы образ не в тот containerd.
 #
 # Локальный узел обрабатывается без ssh: docker save | ctr import.
 # На удалённые узлы образ передаётся файлом (scp), затем импортируется через
@@ -23,6 +27,11 @@ IMAGE="${IMAGE:-rt-demo:1.0}"
 NODES="${NODES:-astra-worker1 astra-worker2}"
 SSH_USER="${SSH_USER:-${SUDO_USER:-kan}}"
 REMOTE_TAR="${REMOTE_TAR:-/tmp/rt-demo-image.tar}"
+CONTAINERD_ADDRESS="${CONTAINERD_ADDRESS:-/run/containerd/containerd.sock}"
+# Команда ctr с явным сокетом и namespace kubelet'а: массив — для локального
+# запуска, строка — для команды, передаваемой на узел через ssh.
+CTR=(ctr --address "$CONTAINERD_ADDRESS" -n k8s.io)
+CTR_REMOTE="ctr --address $CONTAINERD_ADDRESS -n k8s.io"
 
 if [ "${EUID}" -ne 0 ]; then
     echo "ОШИБКА: скрипт нужно запускать от root: sudo $0" >&2
@@ -59,9 +68,15 @@ run_scp() { "${AS_USER[@]}" scp "${SSH_OPTS[@]}" "$@"; }
 
 LOCAL_HOST="$(hostname -s)"
 
+if [ ! -S "$CONTAINERD_ADDRESS" ]; then
+    echo "ОШИБКА: нет сокета containerd $CONTAINERD_ADDRESS на $LOCAL_HOST" >&2
+    echo "Укажите нужный: sudo CONTAINERD_ADDRESS=... $0" >&2
+    exit 1
+fi
+
 echo ">>> Локальный узел $LOCAL_HOST: импорт $IMAGE в containerd (k8s.io)"
-docker save "$IMAGE" | ctr -n k8s.io images import -
-ctr -n k8s.io images ls -q | grep -F "rt-demo" || {
+docker save "$IMAGE" | "${CTR[@]}" images import -
+"${CTR[@]}" images ls -q | grep -F "rt-demo" || {
     echo "ОШИБКА: образ не появился в containerd на $LOCAL_HOST" >&2
     exit 1
 }
@@ -86,17 +101,17 @@ for node in "${remote_nodes[@]}"; do
     echo ">>> $node: копирование образа ($SSH_USER@$node:$REMOTE_TAR)"
     run_scp "$TAR" "$SSH_USER@$node:$REMOTE_TAR"
     echo ">>> $node: импорт в containerd (потребуется пароль sudo на $node)"
-    run_ssh -t "$SSH_USER@$node" \
-        "sudo ctr -n k8s.io images import '$REMOTE_TAR' && rm -f '$REMOTE_TAR'"
-done
-
-echo
-echo ">>> Проверка: образ rt-demo в containerd на узлах"
-echo "--- $LOCAL_HOST"
-ctr -n k8s.io images ls | grep -F "rt-demo"
-for node in "${remote_nodes[@]}"; do
-    echo "--- $node"
-    run_ssh -t "$SSH_USER@$node" "sudo ctr -n k8s.io images ls | grep -F rt-demo"
+    # Проверка сокета, импорт и сразу проверка — один вызов sudo на узел.
+    # Архив удаляется в любом случае (при повторном запуске копируется заново).
+    run_ssh -t "$SSH_USER@$node" "sudo sh -c '
+        if [ ! -S $CONTAINERD_ADDRESS ]; then
+            echo \"ОШИБКА: нет сокета containerd $CONTAINERD_ADDRESS на $node\" >&2
+            rm -f $REMOTE_TAR; exit 1
+        fi
+        $CTR_REMOTE images import $REMOTE_TAR; rc=\$?
+        rm -f $REMOTE_TAR
+        [ \$rc -eq 0 ] || exit \$rc
+        $CTR_REMOTE images ls | grep -F rt-demo'"
 done
 
 echo
