@@ -208,6 +208,19 @@ class SingleOpsTest(unittest.TestCase):
             with self.assertRaises(L.BadRequest):
                 la.delete_worker(bad)
 
+    def test_delete_worker_takes_scale_lock(self):
+        la, k8s, _, _ = make()
+        la.scale(1)
+        done = threading.Event()
+        with la._scale_lock:
+            t = threading.Thread(target=lambda: (la.delete_worker("rt-worker-001"), done.set()))
+            t.start()
+            self.assertFalse(done.wait(0.1))
+            self.assertIn(("Deployment", "rt-worker-001"), k8s.objects)
+        t.join(5)
+        self.assertTrue(done.is_set())
+        self.assertNotIn(("Deployment", "rt-worker-001"), k8s.objects)
+
     def test_delete_pod(self):
         la, k8s, _, _ = make()
         k8s.objects[("Pod", "rt-worker-001-abc")] = {
@@ -296,20 +309,36 @@ class BootstrapTest(unittest.TestCase):
         self.assertGreaterEqual(clock.now, L.REDIS_READY_TIMEOUT)
         self.assertNotIn(("create", "Job", m.BUS_INIT_NAME), k8s.calls)
 
-    def test_job_failed(self):
+    def _job_run(self, job_statuses):
+        """bootstrap, где Job проходит через заданные status по очереди (последний повторяется)."""
         la, k8s, _, _ = make()
 
         def hook(kind, name, obj, n):
             if kind == "Deployment":
                 obj["status"] = {"readyReplicas": 1}
-            if kind == "Job" and n >= 2:
-                obj["status"] = {"failed": 6}
+            if kind == "Job":
+                obj["status"] = job_statuses[min(n, len(job_statuses)) - 1]
         k8s.status_hook = hook
         la.bootstrap()
+        return la, k8s
+
+    def test_job_failed_condition(self):
+        la, k8s = self._job_run([{}, {"failed": 7, "conditions": [
+            {"type": "Failed", "status": "True", "reason": "BackoffLimitExceeded"}]}])
         st = la.bootstrap_status()
         self.assertEqual(st["phase"], "error")
         self.assertIn("Job", st["error"])
         self.assertEqual(k8s.names("Deployment"), [m.REDIS_NAME])
+
+    def test_job_failed_above_backoff_limit_without_condition(self):
+        la, _ = self._job_run([{}, {"failed": 7}])
+        self.assertEqual(la.bootstrap_status()["phase"], "error")
+
+    def test_job_failed_equal_backoff_limit_still_waits(self):
+        # failed == backoffLimit: последняя попытка ещё может пройти (Minor #2).
+        la, k8s = self._job_run([{}, {"failed": 6}, {"failed": 6, "succeeded": 1}])
+        self.assertEqual(la.bootstrap_status()["phase"], "done")
+        self.assertIn("rt-worker-001", k8s.names("Deployment"))
 
     def test_job_timeout(self):
         la, k8s, _, clock = make()
@@ -324,7 +353,7 @@ class BootstrapTest(unittest.TestCase):
         gate = threading.Event()
         entered = threading.Event()
 
-        def slow():
+        def slow(cancel=None):
             entered.set()
             gate.wait(5)
             la._finish("done", None)
@@ -340,11 +369,58 @@ class BootstrapTest(unittest.TestCase):
         la._boot_thread.join(5)
         self.assertEqual(la.bootstrap_status()["runs"], 2)
 
-    def test_teardown_cancels_bootstrap(self):
+    def test_teardown_cancels_running_bootstrap(self):
         la, k8s, _, _ = make()
-        la._cancel.set()
-        la.bootstrap()  # start_bootstrap сбрасывает флаг; прямой вызов видит его
+        cancel = threading.Event()
+        cancel.set()
+        la.bootstrap(cancel)
         self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        self.assertIsNone(la._boot_cancel)
+
+    def test_teardown_during_bootstrap_thread(self):
+        la, k8s, _, _ = make()
+        k8s.status_hook = lambda kind, name, obj, n: None  # redis никогда не готов
+        la.poll_interval = 0.01
+        la.sleep = time.sleep
+        la.clock = time.monotonic
+        self.assertTrue(la.start_bootstrap())
+        deadline = time.time() + 5
+        while time.time() < deadline and la.bootstrap_status()["phase"] != "redis":
+            time.sleep(0.005)
+        la.teardown()
+        la._boot_thread.join(5)
+        self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        self.assertNotIn(("create", "Job", m.BUS_INIT_NAME), k8s.calls)
+
+    def test_scale_works_after_teardown(self):
+        # Регрессия Important #1: teardown не должен ломать scale и следующий bootstrap.
+        la, k8s, _, clock = make()
+        k8s.status_hook = ready_hook
+        la.bootstrap()
+        la.teardown()
+        self.assertEqual(k8s.names("Deployment"), [])
+        res = la.scale(4)
+        self.assertEqual(res["created"], [m.worker_name(i) for i in range(1, 5)])
+        self.assertEqual(k8s.names("Deployment"), [m.worker_name(i) for i in range(1, 5)])
+        # и после teardown во время bootstrap'а — тоже
+        cancel = threading.Event()
+        la._boot_cancel = cancel
+        la.teardown()
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(la.scale(2)["created"], ["rt-worker-001", "rt-worker-002"])
+        k8s.get_counts.clear()
+        la.bootstrap()
+        self.assertEqual(la.bootstrap_status()["phase"], "done")
+
+    def test_cancelled_maps_to_409(self):
+        self.assertEqual(L.http_status(L.Cancelled("x")), 409)
+        self.assertEqual(L.http_status(L.Conflict("x")), 409)
+        self.assertEqual(L.http_status(L.BadRequest("x")), 400)
+        self.assertEqual(L.http_status(L.NotFound("x")), 404)
+        self.assertEqual(L.http_status(L.K8sApiError(500, "x")), 502)
+        self.assertEqual(L.http_status(RuntimeError("x")), 500)
+        self.assertEqual(L.error_message(L.K8sApiError(403, "Forbidden")),
+                         "Kubernetes API: 403 Forbidden")
 
 
 class StatusTest(unittest.TestCase):
@@ -358,6 +434,7 @@ class StatusTest(unittest.TestCase):
             "status": {"phase": "Running", "containerStatuses": [{"restartCount": 2}]}}
         r.set(common.hb_key("rt-worker-001"), "1", ex=15)
         r.set("rt:worker:rt-worker-001", "x")
+        k8s.objects[("Pod", "foreign")] = {"kind": "Pod", "metadata": {"name": "foreign"}}
         os.makedirs(os.path.join(la.cfg.shared_dir, "workers"))
         with open(os.path.join(la.cfg.shared_dir, "events.log"), "w") as f:
             f.write("abc")
@@ -367,6 +444,7 @@ class StatusTest(unittest.TestCase):
         json.dumps(st)  # сериализуется
         self.assertEqual(st["pods"], [{"name": "rt-worker-001-x", "node": "astra-worker1",
                                        "phase": "Running", "restarts": 2, "role": "worker"}])
+        self.assertIn(("list", "Pod", "app.kubernetes.io/part-of=rt-demo"), k8s.calls)
         self.assertEqual(st["workers_alive"], ["rt-worker-001"])
         self.assertEqual(st["worker_deployments"], ["rt-worker-001", "rt-worker-002"])
         self.assertEqual(st["bus"], "ok")

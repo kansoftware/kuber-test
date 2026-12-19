@@ -1,7 +1,8 @@
 """HTML-дашборд launcher'а: чистая функция status -> html (stdlib).
 
 Все динамические значения экранируются через html.escape. Действия выполняются
-через fetch() к API launcher'а; страница обновляется каждые 3 с.
+через fetch() к API launcher'а. Страница перезагружается JS-таймером каждые 3 с,
+кроме моментов, когда фокус в поле ввода или идёт запрос; без JS — <noscript> meta refresh.
 """
 import datetime
 import html
@@ -64,7 +65,16 @@ def _shared(status) -> str:
 
 
 _SCRIPT = """
+let inFlight = 0;
+function busy() {
+  const el = document.activeElement;
+  const typing = el && ['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName);
+  return inFlight > 0 || typing;
+}
+// Автообновление: пропускаем, пока пользователь вводит число или идёт запрос.
+setInterval(function () { if (!busy()) location.reload(); }, REFRESH_MS);
 async function call(method, url, body) {
+  inFlight++;
   try {
     const opts = {method: method, headers: {'Content-Type': 'application/json'}};
     if (body !== undefined) opts.body = JSON.stringify(body);
@@ -73,6 +83,8 @@ async function call(method, url, body) {
     document.getElementById('result').textContent = r.status + ' ' + t;
   } catch (e) {
     document.getElementById('result').textContent = 'ошибка: ' + e;
+  } finally {
+    inFlight--;
   }
 }
 function delPod(name) {
@@ -113,10 +125,10 @@ def render(status: dict) -> str:
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="refresh" content="{REFRESH_SEC}">
+<noscript><meta http-equiv="refresh" content="{REFRESH_SEC}"></noscript>
 <title>rt-demo launcher</title>
 <style>{_STYLE}</style>
-<script>{_SCRIPT}</script>
+<script>{_SCRIPT.replace("REFRESH_MS", str(REFRESH_SEC * 1000))}</script>
 </head>
 <body>
 <h1>rt-demo launcher</h1>

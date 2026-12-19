@@ -31,7 +31,13 @@ def sample(**over):
 class DashboardTest(unittest.TestCase):
     def test_basic_content(self):
         html = dashboard.render(sample())
-        self.assertIn('<meta http-equiv="refresh" content="3">', html)
+        self.assertIn('<noscript><meta http-equiv="refresh" content="3"></noscript>', html)
+        # вне <noscript> meta refresh нет — обновляет JS-таймер
+        self.assertEqual(html.count('http-equiv="refresh"'), 1)
+        self.assertIn("setInterval(", html)
+        self.assertIn(", 3000)", html)
+        self.assertIn("document.activeElement", html)
+        self.assertIn("inFlight", html)
         self.assertIn("rt-worker-001-abc", html)
         self.assertIn("astra-worker1", html)
         self.assertIn("events.log", html)
