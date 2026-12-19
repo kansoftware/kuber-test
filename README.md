@@ -149,10 +149,13 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 
 Перед шагами `demo.sh` проверяет готовность (preflight): фаза bootstrap `done`, Deployment
 `redis-bus` Ready, шина `ok`, Deployment'ов worker'ов столько же, сколько `total_workers`, и
-не меньше `total_workers` живых по heartbeat. Если это не так (например, после teardown,
-фаза `torn-down`), скрипт показывает состояние и предлагает выполнить `POST /api/bootstrap`
-(при `DEMO_AUTO=1` выполняет без вопроса). Затем ждёт готовности до `READY_TIMEOUT` с.
-При отказе или таймауте скрипт завершается с кодом 1.
+не меньше `total_workers` живых по heartbeat. Если не хватает только живых (сразу после
+`deploy.sh` Deployment'ы уже созданы, а pod'ы ещё стартуют), скрипт сначала ждёт heartbeat
+до `ALIVE_WAIT` с без bootstrap и при успехе печатает `preflight OK`. Если не выполнены и
+другие условия (например, после teardown, фаза `torn-down`) или живые так и не появились,
+скрипт показывает состояние и предлагает выполнить `POST /api/bootstrap` (при `DEMO_AUTO=1`
+выполняет без вопроса). Затем ждёт готовности до `READY_TIMEOUT` с. При отказе или таймауте
+скрипт завершается с кодом 1.
 
 Шаги `demo.sh` (время событий выводится в UTC):
 
@@ -168,9 +171,12 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 
 Ожидаемые результаты проверяются, по каждой проверке печатается `✓` или `✗`:
 
-- шаг 3 — события `stopping` и `started` от `rt-worker-001`;
+- шаг 3 — события `stopping` и `started` от `rt-worker-001` (`started` — от нового pod'а,
+  события удалённого pod'а не засчитываются);
 - шаги 4–5 — число Deployment'ов worker'ов равно цели;
-- шаг 6 — число `pong` равно числу живых worker'ов; шаг 7 — то же для `touched`;
+- шаги 6–7 — перед broadcast живых по heartbeat столько же, сколько цель масштабирования
+  (20; ожидание до `ALIVE_WAIT` с); затем число `pong` (шаг 6) / `touched` (шаг 7) равно
+  числу живых worker'ов;
 - каждый `POST` к API — успешный HTTP-ответ (например, `503` у broadcast — это `✗`).
 
 Учитываются только новые события. Перед командой скрипт запоминает `events_seq` из
@@ -187,6 +193,7 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 | `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
 | `DEMO_TEARDOWN` | `1` | `0` — не удалять демо на шаге 9 |
 | `READY_TIMEOUT` | `300` | ожидание готовности после bootstrap в preflight, с |
+| `ALIVE_WAIT` | `60` | ожидание heartbeat от всех worker'ов, с: в preflight до предложения bootstrap, после масштабирования и перед broadcast на шагах 6–7 |
 | `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, с |
 | `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, с |
 | `LOG_DIR` | `/tmp` | каталог для логов launcher'а, которые сохраняет `teardown.sh` |

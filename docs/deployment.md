@@ -418,8 +418,14 @@ heartbeat (не больше 5 с) `rt:workers` пуст и `workers_alive` на
 - Deployment'ов worker'ов ровно `total_workers`;
 - живых по heartbeat (`workers_alive`) не меньше `total_workers`.
 
-Если хотя бы одно условие не выполнено (например, после `POST /api/teardown`
-фаза `torn-down` и шины нет), скрипт показывает состояние и спрашивает,
+Если не выполнено только последнее условие (так бывает сразу после
+`deploy.sh`: он завершается, как только созданы Deployment'ы, а pod'ы ещё
+стартуют), скрипт сначала ждёт heartbeat до `ALIVE_WAIT` с, bootstrap не
+предлагает и при успехе печатает `preflight OK`.
+
+Если не выполнены и другие условия (например, после `POST /api/teardown`
+фаза `torn-down` и шины нет) или живые не появились за `ALIVE_WAIT` с,
+скрипт показывает состояние и спрашивает,
 выполнить ли `POST /api/bootstrap` (при `DEMO_AUTO=1` выполняет без вопроса).
 Если bootstrap уже идёт, скрипт просто ждёт. Готовности ждёт до
 `READY_TIMEOUT` с. При отказе или таймауте `demo.sh` завершается с кодом 1.
@@ -440,8 +446,9 @@ heartbeat (не больше 5 с) `rt:workers` пуст и `workers_alive` на
 
 | Шаг | Проверка |
 |-----|----------|
-| 3 | от `rt-worker-001` пришли новые события `stopping` и `started` (ожидание до `EVENT_WAIT` с) |
+| 3 | от `rt-worker-001` пришли новые события `stopping` и `started`; `started` засчитывается только от pod'а, отличного от удалённого (ожидание до `EVENT_WAIT` с) |
 | 4–5 | число Deployment'ов worker'ов равно цели |
+| 6–7 | перед broadcast живых по heartbeat столько же, сколько цель масштабирования (20; ожидание до `ALIVE_WAIT` с) — чтобы ответы сравнивались с устоявшимся набором worker'ов |
 | 6 | число worker'ов, ответивших `pong`, равно числу живых (ожидание до `REPLY_WAIT` с) |
 | 7 | то же для `touched` |
 | любой `POST` | успешный HTTP-ответ (например, `503` у broadcast или `409` у `/api/workers` — `✗`) |
@@ -466,6 +473,7 @@ heartbeat (не больше 5 с) `rt:workers` пуст и `workers_alive` на
 | `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
 | `DEMO_TEARDOWN` | `1` | `0` — пропустить teardown на шаге 9 |
 | `READY_TIMEOUT` | `300` | ожидание готовности после bootstrap, с |
+| `ALIVE_WAIT` | `60` | ожидание heartbeat от всех worker'ов, с: в preflight до предложения bootstrap, после масштабирования и перед broadcast на шагах 6–7 |
 | `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, с |
 | `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, с |
 | `LOG_DIR` | `/tmp` | передаётся в `teardown.sh`: каталог для логов launcher'а |

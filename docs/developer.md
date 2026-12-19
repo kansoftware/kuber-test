@@ -221,6 +221,9 @@ flowchart LR
   строку в файл и создаёт каталоги при необходимости. Файл открывается через
   `os.open(O_WRONLY|O_APPEND|O_CREAT)`, строка пишется одним `os.write` под
   эксклюзивной `fcntl.lockf(LOCK_EX)`; блокировка снимается в `finally`.
+  Блокировки `lockf` принадлежат процессу и потоки одного процесса не
+  разделяют, поэтому open, `lockf`, запись и close выполняются ещё и под
+  модульным `threading.Lock`.
   Зачем: в `events.log` одновременно пишут pod'ы с разных узлов, а `O_APPEND`
   на NFS не атомарен между клиентами — каждый клиент сам вычисляет конец
   файла, и параллельные записи затирают друг друга (NUL-байты, пропавшие
@@ -801,7 +804,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 |------|---------------|
 | `test_config.py` | значения по умолчанию, разбор env, ошибки, ограничения между полями (`MAX_WORKERS`, `PORT_WORKERS`, диапазон NodePort, `REDIS_PORT`) |
 | `test_manifests.py` | метки, Redis, Job, Deployment и Service worker'ов |
-| `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
+| `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), потоки одного процесса не пишут одновременно, блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
 | `test_bus_init.py` | `wait_for_bus`, `reset_bus`, `prepare_shared`, `main` |
 | `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost; медленный клиент отключается по дедлайну, предел одновременных подключений), shutdown, `run`, сигналы, `worker_from_env` |
 | `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), teardown → фаза `torn-down` и `409` у scale без `redis-bus`, status (`events_seq`), EventBuffer (монотонный `seq`, в том числе после вытеснения и из нескольких потоков)/подписчик, `K8sOps` с поддельным API, `http_status` |
@@ -853,7 +856,11 @@ JSON-состоянию), `kubectl` и `nc`. Сценарии: всё готов
 лог launcher'а сохранён); шина down / фаза `torn-down` (preflight с bootstrap
 при `DEMO_AUTO=1`, отказ «N», таймаут готовности — exit 1); broadcast → `503`;
 в буфере только старые события; перезапуск launcher'а (`events_seq`
-уменьшился); сбой `/api/status` при снятии базового `seq`; сбой `kubectl
+уменьшился); сбой `/api/status` при снятии базового `seq`; сразу после
+`deploy.sh` живых меньше `total_workers` (preflight ждёт heartbeat без
+bootstrap; не дождался за `ALIVE_WAIT` — предлагает bootstrap); после
+масштабирования живых 19 из 20 (`✗` перед broadcast); `started` только от
+удалённого pod'а (`✗`); сбой `kubectl
 logs` в `teardown.sh` (только предупреждение). Ожидаемый результат —
 `Итого: пройдено N, не пройдено 0`. `unittest discover` этот тест не
 запускает.

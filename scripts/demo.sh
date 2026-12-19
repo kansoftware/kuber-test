@@ -5,17 +5,21 @@
 #   DEMO_AUTO=1 scripts/demo.sh — без пауз, bootstrap и teardown без подтверждения
 #
 # Preflight: фаза bootstrap done, redis-bus Ready, шина ok, worker Deployment'ов =
-# total_workers, живых по heartbeat >= total_workers. Иначе — показать состояние и
-# предложить POST /api/bootstrap (при DEMO_AUTO=1 — да), затем ждать готовности до
-# READY_TIMEOUT с. Не дождались или отказ — выход 1.
+# total_workers, живых по heartbeat >= total_workers. Если не хватает только живых
+# (Deployment'ы созданы, pod'ы ещё стартуют — обычно сразу после deploy.sh), сначала
+# ждём heartbeat до ALIVE_WAIT с без bootstrap. Иначе (или не дождались) — показать
+# состояние и предложить POST /api/bootstrap (при DEMO_AUTO=1 — да), затем ждать
+# готовности до READY_TIMEOUT с. Не дождались или отказ — выход 1.
 #
 # Шаги: 1 статус → 2 nc 10001..10003 → 3 удаление pod'а и его пересоздание →
 # 4–5 масштабирование 30→10→20 (от фактического числа) → 6–7 broadcast ping/touch →
 # 8 ls /shared из pod'ов на двух разных узлах → 9 teardown.
 #
-# Проверки (✓/✗): шаг 3 — события stopping и started от rt-worker-001; шаги 4–5 —
-# число worker Deployment'ов = цели; шаг 6 — число pong = живым worker'ам; шаг 7 —
-# число touched = живым worker'ам; каждый POST — успешный HTTP-ответ. Новыми
+# Проверки (✓/✗): шаг 3 — события stopping и started от rt-worker-001 (started — от
+# pod'а, отличного от удалённого); шаги 4–5 — число worker Deployment'ов = цели;
+# шаги 6–7 — перед broadcast живых по heartbeat = цели масштабирования (ждём до
+# ALIVE_WAIT с), затем число pong (шаг 6) / touched (шаг 7) = живым worker'ам;
+# каждый POST — успешный HTTP-ответ. Новыми
 # считаются только события с seq больше events_seq, запомненного перед командой
 # (старые события из буфера launcher'а не засчитываются). При ✗ сценарий не
 # обрывается; в конце — «Проверок: N, ошибок: M», exit code 1, если были ✗.
@@ -28,6 +32,9 @@
 #   DEMO_TEARDOWN — 0 = не удалять демо в конце (по умолчанию 1: удалить; без
 #                   DEMO_AUTO=1 — после подтверждения)
 #   READY_TIMEOUT — ожидание готовности после bootstrap, с (по умолчанию 300)
+#   ALIVE_WAIT    — ожидание heartbeat от всех worker'ов, с (по умолчанию 60): в
+#                   preflight до предложения bootstrap, после масштабирования и
+#                   перед broadcast на шагах 6–7
 #   EVENT_WAIT    — ожидание stopping/started на шаге 3, с (по умолчанию 30)
 #   REPLY_WAIT    — ожидание pong/touched на шагах 6–7, с (по умолчанию 10)
 set -euo pipefail
@@ -38,6 +45,7 @@ NODE_IP="${NODE_IP:-192.168.122.95}"
 DEMO_AUTO="${DEMO_AUTO:-0}"
 DEMO_TEARDOWN="${DEMO_TEARDOWN:-1}"
 READY_TIMEOUT="${READY_TIMEOUT:-300}"
+ALIVE_WAIT="${ALIVE_WAIT:-60}"
 EVENT_WAIT="${EVENT_WAIT:-30}"
 REPLY_WAIT="${REPLY_WAIT:-10}"
 API="http://${LAUNCHER_HOST}:10080"
@@ -178,7 +186,7 @@ baseline_ok() {
 }
 
 # Разбор событий из /api/status. Аргументы: режим (show|count), seq, типы через
-# запятую, worker, сколько показать. Новые — события с seq > заданного. Если
+# запятую, worker, сколько показать, [pod, события которого не считать]. Новые — события с seq > заданного. Если
 # events_seq меньше заданного, launcher перезапущен (нумерация началась заново) —
 # новыми считаются все события буфера. seq «-» (базы нет) — новых событий нет.
 read -r -d '' EV_PY <<'EOF' || true
@@ -190,6 +198,7 @@ if sys.argv[2] == "-":
 since = int(sys.argv[2] or 0)
 types = set(filter(None, sys.argv[3].split(",")))
 worker, limit = sys.argv[4], int(sys.argv[5] or 25)
+skip_pod = sys.argv[6] if len(sys.argv) > 6 else ""
 try:
     s = json.load(sys.stdin)
 except ValueError:
@@ -207,7 +216,8 @@ new = [e for e in evs if int(e.get("seq") or 0) > since]
 if mode == "show" and since and new and min(int(e.get("seq") or 0) for e in new) > since + 1:
     print("# часть новых событий уже вытеснена из буфера launcher'а", file=sys.stderr)
 out = [e for e in new
-       if (not types or e.get("type") in types) and (not worker or e.get("worker") == worker)]
+       if (not types or e.get("type") in types) and (not worker or e.get("worker") == worker)
+       and (not skip_pod or e.get("pod") != skip_pod)]
 if mode == "count":
     print(len({e.get("worker") for e in out}))
 else:
@@ -223,9 +233,10 @@ EOF
 events_since() {
     { api_status || true; } | python3 -c "$EV_PY" show "$1" "${2:-}" "${3:-}" "${4:-25}"
 }
-# count_since <seq> <типы,...> [worker] — число разных worker'ов с новыми событиями.
+# count_since <seq> <типы,...> [worker] [pod] — число разных worker'ов с новыми
+# событиями (события от pod'а <pod> не считаются).
 count_since() {
-    { api_status || true; } | python3 -c "$EV_PY" count "$1" "${2:-}" "${3:-}" 0
+    { api_status || true; } | python3 -c "$EV_PY" count "$1" "${2:-}" "${3:-}" 0 "${4:-}"
 }
 alive_count() {
     { api_status || true; } | python3 -c '
@@ -237,8 +248,24 @@ except ValueError:
 '
 }
 
+# wait_alive <n> <таймаут> — ждать, пока живых по heartbeat станет ровно n; последнее
+# значение — в ALIVE; код 1, если не дождались.
+ALIVE=0
+wait_alive() {
+    local n=$1 deadline=$((SECONDS + $2)) prev=
+    while :; do
+        ALIVE=$(alive_count)
+        [ "$ALIVE" != "$prev" ] && echo "  живых по heartbeat: $ALIVE (цель $n)"
+        prev=$ALIVE
+        [ "$ALIVE" -eq "$n" ] && return 0
+        [ "$SECONDS" -ge "$deadline" ] && { note "живых $ALIVE, а не $n, за $2 с"; return 1; }
+        sleep 2
+    done
+}
+
 # ready_state — печатает невыполненные условия готовности; код 0 — всё готово.
-# Строка «bootstrap выполняется» — bootstrap уже идёт (запускать не нужно).
+# Строка «bootstrap выполняется» — bootstrap уже идёт (запускать не нужно);
+# строка «живых по heartbeat» — не хватает только heartbeat (pod'ы стартуют).
 ready_state() {
     local rr
     rr=$({ $K get deploy redis-bus -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true; })
@@ -298,8 +325,22 @@ note "Время в выводе — UTC; сейчас $(date -u '+%Y-%m-%d %H:%
 
 # --- preflight ------------------------------------------------------------------------
 printf '\n%s========== Проверка готовности (preflight) ==========%s\n' "$B" "$N"
+preflight_ok=0
 if state=$(ready_state); then
-    note "готово: bootstrap done, redis-bus Ready, шина ok, все worker'ы живы"
+    preflight_ok=1
+elif [[ "$state" == "живых по heartbeat"* && "$state" != *$'\n'* ]]; then
+    # Только alive < total: Deployment'ы есть, pod'ы ещё стартуют (deploy.sh
+    # возвращается, как только созданы Deployment'ы) — bootstrap не нужен, ждём.
+    note "bootstrap done, шина ok, Deployment'ы созданы; $state — pod'ы стартуют"
+    note "ждём heartbeat от всех worker'ов (до ${ALIVE_WAIT} с), bootstrap не нужен"
+    if wait_ready "$ALIVE_WAIT"; then
+        preflight_ok=1
+    elif state=$(ready_state); then
+        preflight_ok=1
+    fi
+fi
+if [ "$preflight_ok" = "1" ]; then
+    note "preflight OK: bootstrap done, redis-bus Ready, шина ok, все worker'ы живы"
 else
     note "демо не готово:"
     printf '  - %s\n' "${state//$'\n'/$'\n'  - }"
@@ -375,7 +416,8 @@ else
         deadline=$((SECONDS + EVENT_WAIT))
         while :; do
             n_stop=$(count_since "$seq0" stopping rt-worker-001)
-            n_start=$(count_since "$seq0" started rt-worker-001)
+            # started — только от нового pod'а (не от удалённого $OLD_POD)
+            n_start=$(count_since "$seq0" started rt-worker-001 "$OLD_POD")
             [ "$n_stop" -ge 1 ] && [ "$n_start" -ge 1 ] && break
             [ "$SECONDS" -ge "$deadline" ] && break
             sleep 2
@@ -389,9 +431,9 @@ pause
 
 # --- 4–5. масштабирование ---------------------------------------------------------------
 # scale_to <n> — POST /api/workers, ожидание n Deployment'ов (до 120 с) и n живых
-# по heartbeat (до 60 с); проверка: Deployment'ов = n.
+# по heartbeat (до ALIVE_WAIT с); проверка: Deployment'ов = n.
 scale_to() {
-    local n=$1 deadline cnt prev='' alive
+    local n=$1 deadline cnt prev=''
     if post_ok /api/workers "{\"count\": $n}"; then
         deadline=$((SECONDS + 120))
         while :; do
@@ -402,16 +444,8 @@ scale_to() {
             [ "$SECONDS" -ge "$deadline" ] && { note "цель не достигнута за 120 с"; break; }
             sleep 2
         done
-        note "ждём, пока живых по heartbeat станет $n (до 60 с)"
-        deadline=$((SECONDS + 60)); prev=
-        while :; do
-            alive=$(alive_count)
-            [ "$alive" != "$prev" ] && echo "  живых по heartbeat: $alive (цель $n)"
-            prev=$alive
-            [ "$alive" -eq "$n" ] && break
-            [ "$SECONDS" -ge "$deadline" ] && { note "живых $alive, а не $n, за 60 с"; break; }
-            sleep 2
-        done
+        note "ждём, пока живых по heartbeat станет $n (до ${ALIVE_WAIT} с)"
+        wait_alive "$n" "$ALIVE_WAIT" || true
     fi
     cnt=$(worker_deploy_count)
     check "worker Deployment'ов: $cnt (цель $n)" "[ $cnt -eq $n ]"
@@ -422,19 +456,25 @@ scale_to 10
 run "$K get deploy -l rt-demo/role=worker"
 pause
 
-step "Масштабирование: $(worker_deploy_count) → 20 worker'ов"
+SCALE_TARGET=20
+step "Масштабирование: $(worker_deploy_count) → $SCALE_TARGET worker'ов"
 note "launcher создаёт недостающие Deployment'ы пачками"
-scale_to 20
+scale_to "$SCALE_TARGET"
 run "$K get deploy -l rt-demo/role=worker"
 run "$K get pods -l rt-demo/role=worker -o wide"
 pause
 
 # --- 6–7. broadcast ----------------------------------------------------------------------
 # broadcast_check <команда> <тип ответа> — broadcast и проверка: ответов (разных
-# worker'ов, только новые события) = живым по heartbeat перед командой.
+# worker'ов, только новые события) = живым по heartbeat перед командой. Перед
+# этим ждём (до ALIVE_WAIT с), пока живых станет SCALE_TARGET: сравнение идёт
+# с устоявшимся набором worker'ов (не дождались — ✗, сравнение всё равно делается).
 broadcast_check() {
     local cmd=$1 reply=$2 seq0 alive got=0 deadline
-    alive=$(alive_count)
+    note "ждём, пока живых по heartbeat станет $SCALE_TARGET (до ${ALIVE_WAIT} с)"
+    wait_alive "$SCALE_TARGET" "$ALIVE_WAIT" || true
+    check "перед $cmd живых по heartbeat: $ALIVE (цель $SCALE_TARGET)" "[ $ALIVE -eq $SCALE_TARGET ]"
+    alive=$ALIVE
     seq0=$(seq_now)
     baseline_ok "$seq0" "$cmd" || true
     note "живых worker'ов по heartbeat: $alive; ждём $reply от каждого (до ${REPLY_WAIT} с, события после seq $seq0)"

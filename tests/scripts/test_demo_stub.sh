@@ -24,6 +24,11 @@
 #      запомненного) — новые события засчитываются, exit 0
 #   е  /api/status падает в момент снятия базового seq (шаг 3 и ping), в буфере
 #      старые события — ✗ «базовый events_seq получен», старые не засчитаны, exit 1
+#   ж  сразу после deploy.sh живых < total, через 2 опроса — все: preflight ждёт
+#      heartbeat (ALIVE_WAIT), bootstrap не запускается, exit 0
+#   ж2 живых < total дольше ALIVE_WAIT — затем предлагается bootstrap
+#   з  после масштабирования живых 19 из 20 — ✗ перед broadcast, exit 1
+#   и  started только от удалённого pod'а — ✗ started, exit 1
 #   teardown: логи сохраняются в LOG_DIR; kubectl logs падает — предупреждение,
 #      teardown продолжается, exit 0
 # Условия expect вычисляются через eval позже, поэтому в одинарных кавычках.
@@ -82,7 +87,7 @@ def workers(n):
 
 def ready():
     st.update(phase="done", running=False, bus="ok", redis_ready=1,
-              deps=st["total"], alive=st["total"])
+              deps=st["total"], alive=st["total"], alive_lag=0)
 
 
 code, body = 200, {}
@@ -96,13 +101,17 @@ elif path == "/api/status" and st.get("status_skip", 0) == 0 and st.get("status_
 elif path == "/api/status":
     if st.get("status_skip", 0) > 0:
         st["status_skip"] -= 1
+    alive_n = st["alive"]
+    if st.get("alive_lag", 0) > 0:  # pod'ы стартуют: ещё alive_lag ответов alive_low
+        st["alive_lag"] -= 1
+        alive_n = st.get("alive_low", 0)
     evs = list(reversed(st["events"]))
     body = {
         "namespace": "rt-system", "total_workers": st["total"],
         "bootstrap": {"phase": st["phase"], "running": st["running"]},
         "pods": [], "worker_deployments": workers(st["deps"]),
         "k8s_error": None, "bus": st["bus"],
-        "workers_alive": workers(st["alive"]) if st["bus"] == "ok" else [],
+        "workers_alive": workers(alive_n) if st["bus"] == "ok" else [],
         "events": evs, "events_seq": evs[0]["seq"] if evs else 0,
         "shared": {"dir": "/shared", "files": [], "available": True},
     }
@@ -116,14 +125,17 @@ elif method == "POST" and path == "/api/workers":
         code, body = 409, {"error": "шина не развёрнута, выполните POST /api/bootstrap"}
     else:
         n = json.loads(data)["count"]
-        st["deps"] = st["alive"] = n
+        st["deps"] = n
+        st["alive"] = min(n, st.get("alive_cap", n))  # alive_cap: часть pod'ов не стартует
         body = {"count": n}
 elif method == "POST" and path.startswith("/api/pods/"):
     old = "rt-worker-001-g%d" % st["gen"]
     st["gen"] += 1
     if st.get("pod_events", True):
         add_event("stopping", "rt-worker-001", old)
-        add_event("started", "rt-worker-001", "rt-worker-001-g%d" % st["gen"], "node-b")
+        # started_from_old: started только от удалённого pod'а (нового started нет)
+        new = old if st.get("started_from_old") else "rt-worker-001-g%d" % st["gen"]
+        add_event("started", "rt-worker-001", new, "node-b")
     body = {"deleted": old}
 elif method == "POST" and path == "/api/bus/broadcast":
     cmd = json.loads(data)["cmd"]
@@ -233,7 +245,7 @@ PASS=0; FAIL=0
 # run_demo <имя> <stdin> [VAR=знач ...] — прогон demo.sh; вывод в $WORK/<имя>.out, код в RC.
 run_demo() {
     local name=$1 input=$2; shift 2
-    env PATH="$BIN:$PATH" LOG_DIR="$WORK" DEMO_TEARDOWN=0 EVENT_WAIT=2 REPLY_WAIT=2 READY_TIMEOUT=6 \
+    env PATH="$BIN:$PATH" LOG_DIR="$WORK" DEMO_TEARDOWN=0 EVENT_WAIT=2 REPLY_WAIT=2 READY_TIMEOUT=6 ALIVE_WAIT=4 \
         LAUNCHER_HOST=stub "$@" bash "$ROOT/scripts/demo.sh" <<<"$input" >"$WORK/$name.out" 2>&1
     RC=$?
     if [ "${STUB_VERBOSE:-0}" = "1" ]; then
@@ -254,12 +266,13 @@ echo "(а) всё готово, с teardown"
 state '{}'
 run_demo a "" DEMO_AUTO=1 DEMO_TEARDOWN=1
 expect "exit 0" '[ $RC -eq 0 ]'
-expect "preflight: готово" 'has a "готово: bootstrap done"'
+expect "preflight: готово" 'has a "preflight OK: bootstrap done"'
 expect "нет ✗" '! has a "✗"'
-expect "итог Проверок: 12, ошибок: 0 (с teardown.sh)" 'has a "Проверок: 12, ошибок: 0" && has a "✓ teardown.sh выполнен (код 0)"'
+expect "итог Проверок: 14, ошибок: 0 (с teardown.sh)" 'has a "Проверок: 14, ошибок: 0" && has a "✓ teardown.sh выполнен (код 0)"'
 expect "stopping/started ✓" 'has a "✓ событие stopping" && has a "✓ событие started"'
 expect "масштабирование 30 → 10 и 10 → 20" 'has a "Масштабирование: 30 → 10" && has a "Масштабирование: 10 → 20"'
 expect "Deployment'ов = цели ✓" 'has a "✓ worker Deployment'"'"'ов: 10 (цель 10)" && has a "✓ worker Deployment'"'"'ов: 20 (цель 20)"'
+expect "перед ping/touch живых = 20 ✓" 'has a "✓ перед ping живых по heartbeat: 20 (цель 20)" && has a "✓ перед touch живых по heartbeat: 20 (цель 20)"'
 expect "pong 20 из 20 ✓, touched 20 из 20 ✓" 'has a "✓ pong: 20 из 20" && has a "✓ touched: 20 из 20"'
 expect "время событий с пометкой UTC" 'grep -qE "^[0-9]{2}:[0-9]{2}:[0-9]{2} UTC #" "$WORK/a.out"'
 expect "bootstrap не запускался" '! has a "post /api/bootstrap"'
@@ -273,7 +286,7 @@ expect "exit 0" '[ $RC -eq 0 ]'
 expect "показано состояние: фаза torn-down" 'has b "фаза bootstrap: torn-down (нужна done)"'
 expect "показано: redis-bus не Ready, шина down" 'has b "redis-bus не Ready" && has b "шина: down: connection refused"'
 expect "предложен и выполнен POST /api/bootstrap" 'has b "post /api/bootstrap" && has b "\"started\": true"'
-expect "после bootstrap — готово, ошибок 0" 'has b "Проверок: 11, ошибок: 0"'
+expect "после bootstrap — готово, ошибок 0" 'has b "Проверок: 13, ошибок: 0"'
 
 echo "(б2) шина down, интерактивно, ответ N"
 state '{"phase": "torn-down", "bus": "down: connection refused", "redis_ready": 0, "deps": 0, "alive": 0}'
@@ -296,7 +309,7 @@ expect "exit 1" '[ $RC -eq 1 ]'
 expect "показан HTTP 503 с подсказкой" 'has v "(HTTP 503)" && has v "выполните POST /api/bootstrap"'
 expect "✗ POST broadcast (2 раза)" '[ "$(grep -c "^✗ POST /api/bus/broadcast выполнен" "$WORK/v.out")" -eq 2 ]'
 expect "✗ pong и touched" 'has v "✗ pong: 0 из 20" && has v "✗ touched: 0 из 20"'
-expect "сценарий дошёл до конца" 'has v "Шаг 8." && has v "Проверок: 11, ошибок: 4"'
+expect "сценарий дошёл до конца" 'has v "Шаг 8." && has v "Проверок: 13, ошибок: 4"'
 
 echo "(г) старые события в буфере не засчитываются"
 state "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d.update(pod_events=False, replies=False); print(json.dumps(d))' "$OLD_EVENTS")"
@@ -305,7 +318,7 @@ expect "exit 1" '[ $RC -eq 1 ]'
 expect "✗ stopping и started" 'has g "✗ событие stopping" && has g "✗ событие started"'
 expect "✗ pong 0 и touched 0" 'has g "✗ pong: 0 из 20" && has g "✗ touched: 0 из 20"'
 expect "старые события не показаны" 'has g "(новых событий: показано 0 из 0; время UTC)" && ! has g "pod=old"'
-expect "итог Проверок: 11, ошибок: 4" 'has g "Проверок: 11, ошибок: 4"'
+expect "итог Проверок: 13, ошибок: 4" 'has g "Проверок: 13, ошибок: 4"'
 
 echo "(д) launcher перезапущен (events_seq < запомненного)"
 state "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d.update(restart_on_broadcast=True); print(json.dumps(d))' "$OLD_EVENTS")"
@@ -322,7 +335,36 @@ expect "✗ базовый seq на шаге 3 и для ping" 'has e "✗ ба�
 expect "старые stopping/started не засчитаны" 'has e "✗ событие stopping" && has e "✗ событие started"'
 expect "старые pong не засчитаны" 'has e "✗ pong: 0 из 20"'
 expect "старые события не показаны" '! has e "pod=old"'
-expect "сценарий дошёл до конца, итог 13/6" 'has e "Шаг 8." && has e "Проверок: 13, ошибок: 6"'
+expect "сценарий дошёл до конца, итог 15/6" 'has e "Шаг 8." && has e "Проверок: 15, ошибок: 6"'
+
+echo "(ж) сразу после deploy.sh: живых < total, через пару опросов — все (без bootstrap)"
+state '{"alive_lag": 2, "alive_low": 7}'
+run_demo zh "" DEMO_AUTO=1 ALIVE_WAIT=15
+expect "exit 0" '[ $RC -eq 0 ]'
+expect "ждали heartbeat, а не bootstrap" 'has zh "ждём heartbeat от всех worker'"'"'ов (до 15 с), bootstrap не нужен"'
+expect "preflight OK" 'has zh "preflight OK: bootstrap done"'
+expect "bootstrap не запускался" '! has zh "post /api/bootstrap" && ! has zh "демо не готово"'
+expect "нет ✗" '! has zh "✗"'
+
+echo "(ж2) живых < total дольше ALIVE_WAIT — предлагается bootstrap"
+state '{"alive_lag": 100, "alive_low": 7}'
+run_demo zh2 "" DEMO_AUTO=1 ALIVE_WAIT=2
+expect "exit 0" '[ $RC -eq 0 ]'
+expect "сначала ждали heartbeat" 'has zh2 "bootstrap не нужен"'
+expect "затем демо не готово и POST /api/bootstrap" 'has zh2 "демо не готово:" && has zh2 "post /api/bootstrap"'
+
+echo "(з) после масштабирования живых 19 из 20 — ✗ перед broadcast"
+state '{"alive_cap": 19}'
+run_demo z "" DEMO_AUTO=1
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "✗ живых 19 (цель 20) перед ping и touch" 'has z "✗ перед ping живых по heartbeat: 19 (цель 20)" && has z "✗ перед touch живых по heartbeat: 19 (цель 20)"'
+expect "pong/touched сравниваются с живыми (19 из 19 ✓)" 'has z "✓ pong: 19 из 19" && has z "✓ touched: 19 из 19"'
+
+echo "(и) started только от удалённого pod'а — не засчитывается"
+state '{"started_from_old": true}'
+run_demo i "" DEMO_AUTO=1
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "✓ stopping, ✗ started" 'has i "✓ событие stopping" && has i "✗ событие started"'
 
 echo "teardown: логи launcher'а"
 state '{}'
