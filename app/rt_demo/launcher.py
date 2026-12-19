@@ -239,7 +239,7 @@ class K8sOps:
         body = copy.deepcopy(body)
         current = self.get(kind, name)
         if current is None:
-            raise K8sApiError(404, "NotFoundError")
+            raise K8sApiError(404, "NotFound")
         rv = _meta(current).get("resourceVersion")
         if rv:
             body["metadata"]["resourceVersion"] = rv

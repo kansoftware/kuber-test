@@ -247,7 +247,7 @@ class FakeK8s:
         key = self._key(body)
         self.calls.append(("replace",) + key)
         if key not in self.objects:
-            raise self.error_cls(404, "NotFoundError")
+            raise self.error_cls(404, "NotFound")
         self.objects[key] = dict(
             body, status=self.objects[key].get("status", {})
         )
@@ -257,7 +257,7 @@ class FakeK8s:
         key = self._key(body)
         self.calls.append(("patch",) + key)
         if key not in self.objects:
-            raise self.error_cls(404, "NotFoundError")
+            raise self.error_cls(404, "NotFound")
         self.objects[key].update(
             {k: v for k, v in body.items() if k != "status"}
         )

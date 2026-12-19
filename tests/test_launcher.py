@@ -712,14 +712,14 @@ class RecordingApi:
             if verb == "read":
                 name = args[0]
                 if name not in self.store:
-                    raise FakeApiException(404, "NotFoundError")
+                    raise FakeApiException(404, "NotFound")
                 return FakeResp(self.store[name])
             if verb == "delete":
                 if args[0] not in self.store:
-                    raise FakeApiException(404, "NotFoundError")
+                    raise FakeApiException(404, "NotFound")
                 return FakeResp({})
             if verb == "create" and args[1]["metadata"]["name"] == "dup":
-                raise FakeApiException(409, "ConflictError")
+                raise FakeApiException(409, "Conflict")
             return FakeResp(args[-1] if args else {})
 
         return fn
