@@ -10,7 +10,14 @@
 
 Все компоненты собраны в один образ `rt-demo:1.0` на базе `astralinux:1.8`. Пакеты
 ставятся только из репозиториев Astra через apt, pip не используется. Роль контейнера
-задаётся его командой.
+задаёт его команда.
+
+## Документация
+
+| Документ | Содержание |
+|----------|------------|
+| [docs/deployment.md](docs/deployment.md) | **Руководство по развертыванию**: требования к кластеру и узлам, сеть и порты, подготовка (образ, NFS, загрузка образа), развертывание, проверка, обновление образа, параметры, удаление, диагностика |
+| [docs/developer.md](docs/developer.md) | **Документация программиста**: архитектура, модули `app/rt_demo`, протокол Redis-шины, метки и RBAC, HTTP API, потоки и блокировки, тесты, ruff и mypy, как добавить команду, endpoint или роль, известные ограничения |
 
 ## Архитектура
 
@@ -55,14 +62,18 @@ flowchart TB
 
 Все объекты помечены метками `app.kubernetes.io/part-of=rt-demo` и
 `rt-demo/role=launcher|bus|bus-init|worker`. Очистка выполняется по этим меткам.
+Подробнее: [docs/developer.md](docs/developer.md).
 
 ## Структура репозитория
 
 | Путь | Назначение |
 |------|------------|
 | `app/rt_demo/` | код: `launcher.py`, `worker.py`, `bus_init.py`, `manifests.py`, `config.py`, `dashboard.py`, `common.py` |
-| `tests/` | unit-тесты (stdlib `unittest`, без кластера и без redis/kubernetes/flask) |
+| `tests/` | unit-тесты (stdlib `unittest`, без кластера и без redis/kubernetes/flask); `fakes.py` — FakeRedis и FakeK8s |
+| `docs/deployment.md` | руководство по развертыванию |
+| `docs/developer.md` | документация программиста |
 | `Dockerfile` | образ `rt-demo:1.0` (FROM `astralinux:1.8`) |
+| `pyproject.toml` | настройки ruff (PEP 8, 79 символов, docstring, аннотации) и mypy (strict) |
 | `k8s/00-namespace.yaml` | namespace `rt-system` |
 | `k8s/10-shared-storage.yaml` | PV `rt-shared-pv` (NFS) и PVC `rt-shared` |
 | `k8s/20-rbac.yaml` | ServiceAccount, Role и RoleBinding `rt-launcher` |
@@ -77,122 +88,76 @@ flowchart TB
 
 ## Требования
 
-- Кластер kubeadm на Astra Linux 1.8 с runtime containerd; `kubectl` у пользователя настроен
-  на кластер. Диапазон NodePort `10000-20000`, порты 10001–10003 и 10080 должны быть свободны.
+Кратко (полностью: [docs/deployment.md, раздел 1–2](docs/deployment.md#1-требования)):
+
+- Кластер kubeadm v1.37 на Astra Linux 1.8 с runtime containerd; `kubectl` у пользователя
+  настроен на кластер. Диапазон NodePort `10000-20000`, порты 10001–10003 и 10080 должны
+  быть свободны.
 - На `astra-58550`: docker и образ `astralinux:1.8`, доступ к `dl.astralinux.ru` при сборке.
 - Права root (sudo) на всех трёх узлах. SSH с `astra-58550` на `astra-worker1` и
   `astra-worker2` (по паролю или по ключу).
 - `curl`, `nc` (netcat) и `python3` на машине, где запускается `demo.sh`.
-- Память: около 30–40 Mi на worker, всего примерно 1,5 Gi на 30 worker'ов, redis и launcher.
+- Память: около 1,5 Gi на 30 worker'ов, redis и launcher.
 
-## Установка и запуск
+## Быстрый старт
 
-Все команды выполняются из корня репозитория на `astra-58550`.
-
-### 1. Сборка образа
-
-```bash
-scripts/build-image.sh          # docker build -t rt-demo:1.0 .
-```
-
-### 2. NFS (root)
+Все команды выполняются из корня репозитория на `astra-58550`. Что делает каждый
+скрипт и какие пароли он запрашивает, описано в
+[docs/deployment.md, разделы 3–4](docs/deployment.md#3-подготовка).
 
 ```bash
-sudo scripts/setup-nfs.sh
+scripts/build-image.sh          # 1. docker build -t rt-demo:1.0 . и проверка образа
+sudo scripts/setup-nfs.sh       # 2. NFS-сервер (/srv/rt-shared) и nfs-common на узлах (ssh)
+sudo scripts/load-image.sh      # 3. образ в containerd всех узлов (ssh/scp; пароли ssh и sudo)
+scripts/deploy.sh               # 4. kubectl apply -f k8s/ и ожидание bootstrap
+scripts/demo.sh                 # 5. сценарий демонстрации (DEMO_AUTO=1 — без пауз)
+scripts/teardown.sh             # 6. удаление (--all — также PV)
 ```
 
-Скрипт ставит `nfs-kernel-server` на astra-58550, экспортирует `/srv/rt-shared` в
-`192.168.122.0/24(rw,sync,no_subtree_check,no_root_squash)` и ставит `nfs-common` на все
-узлы, включая удалённые, через ssh.
+Пояснения к шагам:
 
-### 3. Загрузка образа на узлы (root)
-
-```bash
-sudo scripts/load-image.sh
-```
-
-Образ сохраняется через `docker save` и импортируется в containerd (`ctr -n k8s.io images
-import`). На локальном узле это происходит напрямую. На `astra-worker1` и `astra-worker2`
-файл копируется через `scp` и импортируется командой `ssh -t … sudo ctr …`.
-
-- Для каждого удалённого узла будут запрошены **пароль SSH** (если нет ключей) и
-  **пароль sudo на узле**. Пароль нужно вводить несколько раз, это нормально.
-- Переменные: `NODES` — список удалённых узлов (по умолчанию `"astra-worker1 astra-worker2"`),
-  `SSH_USER` — пользователь для ssh (по умолчанию тот, кто вызвал sudo, иначе `kan`),
-  `IMAGE` — образ (по умолчанию `rt-demo:1.0`). Пример:
-  `sudo NODES="astra-worker1" SSH_USER=kan scripts/load-image.sh`.
-- В манифестах стоит `imagePullPolicy: Never`, поэтому образ должен быть на **каждом** узле.
-  После пересборки образа этот шаг нужно повторить.
-
-### 4. Развёртывание
-
-```bash
-scripts/deploy.sh
-```
-
-Скрипт проверяет доступ к кластеру и выполняет `kubectl apply -f k8s/`. Затем он ждёт
-`rollout status deploy/rt-launcher`, появления Job `bus-initializer` и его завершения
-(`kubectl wait --for=condition=complete`), а также создания всех 30 Deployment'ов
-worker'ов. В конце выводит `kubectl -n rt-system get pods -o wide` и адрес дашборда.
-
-### 5. Дашборд
-
-<http://192.168.122.60:10080/> (NodePort доступен на любом узле). Страница обновляется
-каждые 3 с и показывает pod'ы (имя, узел, фаза, рестарты), живые worker'ы по heartbeat,
-последние 50 событий шины и файлы в `/shared`.
+- Шаг 3 нужно повторять после каждой пересборки образа: в манифестах стоит
+  `imagePullPolicy: Never`, поэтому образ должен быть на **каждом** узле. Порядок
+  обновления: [docs/deployment.md, раздел 6](docs/deployment.md#6-обновление-образа-и-повторный-деплой).
+- `deploy.sh` ждёт rollout launcher'а, завершения Job `bus-initializer` и создания всех
+  Deployment'ов worker'ов. В конце он выводит `kubectl -n rt-system get pods -o wide`.
+- Дашборд: <http://192.168.122.60:10080/> (NodePort доступен на любом узле). Страница
+  обновляется каждые 3 с и показывает pod'ы, живые worker'ы по heartbeat, последние
+  события шины и файлы в `/shared`.
+- `teardown.sh` сохраняет данные в `/srv/rt-shared` (PV с `Retain`). Повторный
+  `deploy.sh` сам снимает старую привязку PV.
 
 > **Внимание:** порт 10080 входит в список «небезопасных» портов браузеров. Chrome, Edge и
 > Firefox откажутся открывать `http://…:10080/` с ошибкой `ERR_UNSAFE_PORT` («This address is
-> restricted»). `curl`, API и `scripts/demo.sh` при этом работают напрямую. Обходные пути для браузера:
+> restricted»). `curl`, API и скрипты при этом работают. Обход для браузера:
 >
-> - проброс порта (рекомендуется), затем открыть `http://<адрес машины с kubectl>:8080/`
->   (или `http://localhost:8080/` на ней самой):
->   ```bash
->   kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080
->   ```
->   `--address 0.0.0.0` открывает API (без авторизации) на всех интерфейсах этой машины — так же,
->   как NodePort; для доступа только с неё самой уберите этот флаг (по умолчанию `127.0.0.1`).
-> - Chrome/Chromium/Edge: запуск с флагом `--explicitly-allowed-ports=10080`;
-> - Firefox: `about:config` → создать строковый параметр
->   `network.security.ports.banned.override` со значением `10080`.
+> ```bash
+> kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080
+> ```
+>
+> Затем откройте `http://<адрес машины с kubectl>:8080/`. Флаг `--address 0.0.0.0` открывает API
+> (без авторизации) на всех интерфейсах. Другие варианты: Chrome с флагом
+> `--explicitly-allowed-ports=10080`, Firefox `about:config` →
+> `network.security.ports.banned.override` = `10080`.
 
-### 6. Демонстрация
-
-```bash
-scripts/demo.sh                 # интерактивно: Enter — следующий шаг
-DEMO_AUTO=1 scripts/demo.sh     # без пауз и без подтверждения teardown
-```
-
-Шаги сценария:
+Шаги `demo.sh`:
 
 1. статус: `kubectl get pods -o wide`, сводка `/api/status`, `SCARD rt:workers`;
 2. `echo | nc 192.168.122.95 10001` (а также 10002 и 10003), ответ `RT-SYSTEM-OK …`;
 3. удаление pod'а `rt-worker-001` через API; Deployment пересоздаёт его, на шине видны `stopping` и `started`;
-4. масштабирование 30 → 10 → 20;
+4. масштабирование до 10, затем до 20 worker'ов;
 5. broadcast `ping` (ответы `pong`) и `touch` (файлы `/shared/workers/*.touch`);
 6. `ls /shared/workers` из двух pod'ов на разных узлах: содержимое одинаковое;
 7. teardown (с подтверждением).
 
-Переменные: `LAUNCHER_HOST` (по умолчанию 192.168.122.60), `NODE_IP` — узел для `nc`
-(по умолчанию 192.168.122.95).
-
-### 7. Удаление
-
-```bash
-scripts/teardown.sh             # всё в rt-system и сам namespace; PV остаётся
-scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
-```
-
-Сначала вызывается `POST /api/teardown`: launcher удаляет worker'ы, redis и Job. Если
-launcher недоступен, те же объекты удаляются через `kubectl` по метке
-`app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher`. Затем удаляются launcher, RBAC,
-PVC и namespace. Данные в `/srv/rt-shared` на NFS-сервере сохраняются в любом случае (PV с
-`persistentVolumeReclaimPolicy: Retain`). Если после `teardown.sh` без `--all` снова
-запустить `deploy.sh`, он сам снимет старую привязку PV (состояние `Released`).
+Переменные `demo.sh`: `LAUNCHER_HOST` (по умолчанию 192.168.122.60), `NODE_IP` — узел для `nc`
+(по умолчанию 192.168.122.95), `DEMO_AUTO=1` — без пауз и без подтверждения teardown.
 
 ## HTTP API launcher'а
 
-Базовый адрес: `http://192.168.122.60:10080`.
+Базовый адрес: `http://192.168.122.60:10080`. Тела запросов в JSON
+(`Content-Type: application/json`). Форматы ответов и коды ошибок описаны в
+[docs/developer.md, раздел 7](docs/developer.md#7-http-api-launcherа).
 
 | Метод и путь | Тело | Действие |
 |--------------|------|----------|
@@ -200,7 +165,7 @@ PVC и namespace. Данные в `/srv/rt-shared` на NFS-сервере со�
 | `GET /healthz` | — | `ok` (liveness/readiness) |
 | `GET /api/status` | — | JSON: bootstrap, pod'ы, Deployment'ы worker'ов, живые worker'ы, события шины, файлы `/shared` |
 | `POST /api/bootstrap` | — | повторный bootstrap (redis → Job → worker'ы); 409, если уже выполняется |
-| `POST /api/workers` | `{"count": N}` | масштабирование: создать недостающие или удалить лишние worker'ы с конца |
+| `POST /api/workers` | `{"count": N}` | масштабирование (0..200): создать недостающие или удалить лишние worker'ы с конца |
 | `DELETE /api/workers/<name>` | — | удалить Deployment и Service worker'а |
 | `POST /api/pods/<pod>/delete` | — | удалить pod (Deployment пересоздаст его) |
 | `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | команда всем worker'ам через `rt:commands` |
@@ -217,26 +182,16 @@ curl -X POST -H 'Content-Type: application/json' -d '{"cmd":"ping"}' http://192.
 ## Конфигурация
 
 Параметры задаются переменными окружения контейнера launcher'а в `k8s/30-launcher.yaml`.
-Launcher передаёт их worker'ам и Job'у. После изменения нужно выполнить
-`kubectl apply -f k8s/30-launcher.yaml`; launcher перезапустится и повторит bootstrap.
-
-| Переменная | По умолчанию | Описание |
-|------------|--------------|----------|
-| `NAMESPACE` | `rt-system` (в манифесте берётся из `metadata.namespace`) | namespace для всех объектов |
-| `IMAGE` | `rt-demo:1.0` | образ для redis, Job и worker'ов |
-| `TOTAL_WORKERS` | `30` | число worker'ов при bootstrap |
-| `BATCH_SIZE` | `5` | размер пачки при создании worker'ов |
-| `BATCH_DELAY_SEC` | `0.5` | пауза между пачками, с |
-| `PORT_WORKERS` | `3` | сколько первых worker'ов слушают TCP и получают NodePort |
-| `BASE_PORT` | `10000` | worker *i* слушает порт `BASE_PORT + i` (10001, 10002, …) |
-| `REDIS_HOST` | `redis-bus` | имя Service шины |
-| `REDIS_PORT` | `6379` | порт Redis |
-| `SHARED_DIR` | `/shared` | точка монтирования общей папки |
-| `PVC_NAME` | `rt-shared` | PVC общей папки |
-
-Ресурсы worker'а: requests cpu 10m / memory 32Mi, limit memory 128Mi.
+Launcher передаёт нужные из них worker'ам и Job'у. После изменения выполните
+`kubectl apply -f k8s/30-launcher.yaml`: launcher перезапустится и повторит bootstrap.
+Основные параметры: `TOTAL_WORKERS` (30), `BATCH_SIZE` (5), `BATCH_DELAY_SEC` (0.5),
+`PORT_WORKERS` (3), `BASE_PORT` (10000), `IMAGE` (`rt-demo:1.0`), `REDIS_HOST`
+(`redis-bus`), `SHARED_DIR` (`/shared`). Полная таблица и особенности (уменьшение числа
+worker'ов, смена портов): [docs/deployment.md, раздел 7](docs/deployment.md#7-изменение-параметров).
 
 ## Проверка
+
+Команды и ожидаемый вывод: [docs/deployment.md, раздел 5](docs/deployment.md#5-проверка-после-развертывания).
 
 - [ ] `python3 -m unittest discover -s tests` — тесты проходят на хосте.
 - [ ] `kubectl -n rt-system get pods -o wide`: redis-bus Running, Job `bus-initializer`
@@ -253,27 +208,29 @@ Launcher передаёт их worker'ам и Job'у. После изменен�
 
 ## Диагностика проблем
 
+Частые случаи (полная таблица: [docs/deployment.md, раздел 9](docs/deployment.md#9-диагностика)):
+
 | Симптом | Причина и решение |
 |---------|-------------------|
-| Браузер не открывает `http://…:10080/`: `ERR_UNSAFE_PORT`, «This address is restricted» | порт 10080 заблокирован в браузерах. Используйте `kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080` и `http://<хост>:8080/`, либо Chrome `--explicitly-allowed-ports=10080`, либо Firefox `about:config` → `network.security.ports.banned.override` = `10080`. `curl` работает без обхода |
-| `deploy.sh`: «namespace rt-system ещё удаляется (Terminating)» | предыдущий teardown не завершился. `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
-| Pod'ы висят в `ContainerCreating`, в `kubectl -n rt-system describe pod <pod>` ошибка `mount failed` / `bad option` / `wrong fs type` | на узле нет `nfs-common` или NFS-сервер не работает. Запустите `sudo scripts/setup-nfs.sh` и проверьте `showmount -e 192.168.122.60` с узла |
-| `ErrImageNeverPull` | образа `rt-demo:1.0` нет в containerd на узле. Выполните `sudo scripts/load-image.sh`; проверка на узле: `sudo ctr -n k8s.io images ls \| grep rt-demo` |
-| PVC `rt-shared` в `Pending` | PV не создан или остался в `Released` после teardown. `kubectl get pv rt-shared-pv`; `deploy.sh` снимает `claimRef` автоматически |
-| Pod'ы в `Pending` с `Insufficient memory` или `OOMKilled` | не хватает памяти. Нужны оба шага: 1) уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml` (например, до 15) и выполните `kubectl apply -f k8s/30-launcher.yaml` — иначе после перезапуска launcher'а bootstrap снова создаст 30; 2) выполните `POST /api/workers {"count":15}` — bootstrap только создаёт недостающие worker'ы и не удаляет лишние, их удаляет именно этот вызов |
-| `deploy.sh` долго ждёт Job `bus-initializer` | `kubectl -n rt-system logs deploy/rt-launcher`, `kubectl -n rt-system get pods`. Обычно redis-bus не стал готов из-за образа или памяти |
-| Launcher в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`. Проверьте RBAC (`k8s/20-rbac.yaml`) и env-переменные |
-| `nc` не отвечает | `kubectl -n rt-system get svc`: должны быть `rt-worker-001..003` с NodePort 10001–10003. Порт мог занять другой Service |
-| На дашборде «Шина: down: …» | `kubectl -n rt-system get pods -l app=redis-bus`; worker'ы и launcher переподключаются к шине автоматически |
+| Браузер: `ERR_UNSAFE_PORT` на `:10080` | используйте `kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080` (см. выше) |
+| `ErrImageNeverPull` | образа нет в containerd на узле: `sudo scripts/load-image.sh` |
+| `ContainerCreating`, `mount failed` / `wrong fs type` | на узле нет `nfs-common` или NFS не работает: `sudo scripts/setup-nfs.sh`, `showmount -e 192.168.122.60` |
+| `deploy.sh`: namespace `Terminating` | `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
+| `Insufficient memory` / `OOMKilled` | уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml`, выполните `kubectl apply`, затем `POST /api/workers {"count":15}` |
+| Launcher в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`; проверьте RBAC и env |
 
-## Unit-тесты
+## Разработка
 
 ```bash
-python3 -m unittest discover -s tests
+python3 -m unittest discover -s tests       # unit-тесты (stdlib, без кластера)
+~/.local/bin/ruff check app tests           # PEP 8, docstring, аннотации
+~/.local/bin/ruff format --check app tests
+python3 -m mypy -p rt_demo                  # mypy strict
+python3 -m mypy tests
 ```
 
-Тесты используют только stdlib и fake-объекты (`tests/fakes.py`). Пакеты redis, kubernetes
-и flask на хосте не нужны: код импортирует их лениво.
+Пакеты redis, kubernetes и flask на хосте не нужны: код импортирует их лениво. Правила
+оформления кода и порядок расширения: [docs/developer.md](docs/developer.md).
 
 ## legacy/
 
