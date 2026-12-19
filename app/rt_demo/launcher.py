@@ -11,7 +11,7 @@
   и их HTTP-коды (``ERROR_STATUS``, :func:`http_status`);
 * чистые функции: :func:`parse_worker_index`, :func:`plan_scale`,
   :func:`batches`, :func:`validate_count`, :func:`pod_summary`,
-  :func:`list_shared`;
+  :func:`carry_over`, :func:`list_shared`;
 * :class:`K8sClient` — протокол операций с Kubernetes API, нужных
   launcher'у; :class:`K8sOps` — его реализация поверх
   kubernetes.client, :func:`make_k8s` — создание in-cluster;
@@ -204,6 +204,32 @@ def pod_summary(pod: JsonDict) -> JsonDict:
     }
 
 
+# Неизменяемые поля spec Service'а, назначаемые сервером: при replace их
+# нужно передать как есть, иначе API отвергнет запрос (422).
+SERVICE_KEEP_FIELDS = ("clusterIP", "clusterIPs", "ipFamilies")
+
+
+def carry_over(body: JsonDict, current: JsonDict) -> JsonDict:
+    """Готовит body к replace поверх существующего объекта current.
+
+    Возвращает копию body с metadata.resourceVersion из current, а для
+    Service — ещё и spec.clusterIP, clusterIPs и ipFamilies (если они
+    есть в current). Остальное берётся из body целиком, поэтому, например,
+    лишние старые порты Service исчезают. Исходные dict не меняются.
+    """
+    out = copy.deepcopy(body)
+    rv = _meta(current).get("resourceVersion")
+    if rv:
+        out["metadata"]["resourceVersion"] = rv
+    if body.get("kind") == "Service":
+        cur_spec = current.get("spec") or {}
+        spec = out.setdefault("spec", {})
+        for field in SERVICE_KEEP_FIELDS:
+            if field in cur_spec:
+                spec[field] = copy.deepcopy(cur_spec[field])
+    return out
+
+
 def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> JsonDict:
     """Возвращает список файлов общей папки для дашборда.
 
@@ -272,10 +298,12 @@ class K8sClient(Protocol):
         """Создаёт объект body (409 — уже существует)."""
 
     def replace(self, body: JsonDict) -> JsonDict:
-        """Заменяет существующий объект body."""
+        """Заменяет существующий объект body (PUT).
 
-    def patch(self, body: JsonDict) -> JsonDict:
-        """Применяет body как patch к существующему объекту."""
+        body должен содержать актуальный metadata.resourceVersion (и
+        неизменяемые поля, например spec.clusterIP Service'а) — см.
+        :func:`carry_over`.
+        """
 
     def get(self, kind: str, name: str) -> JsonDict | None:
         """Возвращает объект или None, если его нет."""
@@ -347,27 +375,14 @@ class K8sOps:
         )
 
     def replace(self, body: JsonDict) -> JsonDict:
-        """Заменяет объект body, подставив текущий resourceVersion.
+        """Заменяет объект body (replace_namespaced_*, один PUT).
 
-        Бросает K8sApiError(404), если объекта нет.
+        Поля, которые нужно взять из текущего объекта (resourceVersion,
+        clusterIP), подставляет вызывающий — :func:`carry_over`.
         """
         kind, name = body["kind"], body["metadata"]["name"]
-        body = copy.deepcopy(body)
-        current = self.get(kind, name)
-        if current is None:
-            raise K8sApiError(404, "NotFound")
-        rv = _meta(current).get("resourceVersion")
-        if rv:
-            body["metadata"]["resourceVersion"] = rv
         return self._json(
             self._call("replace", kind, name, self.namespace, body)
-        )
-
-    def patch(self, body: JsonDict) -> JsonDict:
-        """Применяет body как patch к объекту с тем же kind и именем."""
-        kind, name = body["kind"], body["metadata"]["name"]
-        return self._json(
-            self._call("patch", kind, name, self.namespace, body)
         )
 
     def get(self, kind: str, name: str) -> JsonDict | None:
@@ -572,10 +587,14 @@ class Launcher:
 
     # --- идемпотентное создание
     def ensure(self, body: JsonDict) -> str:
-        """Создаёт объект или обновляет существующий.
+        """Создаёт объект или заменяет существующий.
 
-        create; при 409 — patch для Service, replace для остального.
-        Возвращает "created", "patched" или "replaced".
+        create; при 409 — read-modify-replace: GET текущего объекта,
+        перенос resourceVersion (и clusterIP-полей Service'а, см.
+        :func:`carry_over`), replace. Объект приводится точно к body
+        (у Service, например, исчезают старые порты). Если объект исчез
+        между create и GET — повторный create. Возвращает "created" или
+        "replaced".
         """
         try:
             self.k8s.create(body)
@@ -583,10 +602,11 @@ class Launcher:
         except K8sApiError as exc:
             if exc.status != 409:
                 raise
-        if body["kind"] == "Service":
-            self.k8s.patch(body)
-            return "patched"
-        self.k8s.replace(body)
+        current = self.k8s.get(body["kind"], body["metadata"]["name"])
+        if current is None:
+            self.k8s.create(body)
+            return "created"
+        self.k8s.replace(carry_over(body, current))
         return "replaced"
 
     # --- ожидания

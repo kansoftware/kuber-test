@@ -12,10 +12,12 @@ pubsub(). Структурно совместим с протоколом ``rt_d
 
 ``FakeK8s`` — замена ``rt_demo.launcher.K8sOps`` (протокол
 ``rt_demo.launcher.K8sClient``): хранит объекты в словаре и записывает
-все вызовы в ``.calls``.
+все вызовы в ``.calls``. Как настоящий API, назначает resourceVersion
+и clusterIP Service'а и отвергает replace Service без них.
 """
 
 import collections
+import copy
 import fnmatch
 import threading
 import time
@@ -336,6 +338,9 @@ class FakeK8s:
         # (kind, name) -> HTTP-статус: create бросает ошибку с этим статусом.
         self.fail_create: dict[ObjKey, int] = {}
         self.create_hook: Callable[[JsonDict], object] | None = None
+        # Счётчики resourceVersion и выданных clusterIP.
+        self._rv = 0
+        self._ip = 0
 
     @staticmethod
     def _key(body: JsonDict) -> ObjKey:
@@ -352,32 +357,49 @@ class FakeK8s:
             raise self.error_cls(self.fail_create[key], "boom")
         if key in self.objects:
             raise self.error_cls(409, "AlreadyExists")
-        obj = dict(body)
+        obj = copy.deepcopy(body)
         obj.setdefault("status", {})
+        obj["metadata"]["resourceVersion"] = self._next_rv()
+        if obj["kind"] == "Service":
+            # Как API: сервер назначает неизменяемый clusterIP.
+            self._ip += 1
+            ip = f"10.96.0.{self._ip}"
+            spec = obj.setdefault("spec", {})
+            spec["clusterIP"] = ip
+            spec["clusterIPs"] = [ip]
         self.objects[key] = obj
         return obj
 
+    def _next_rv(self) -> str:
+        """Возвращает следующий resourceVersion (строка, как у API)."""
+        self._rv += 1
+        return str(self._rv)
+
     def replace(self, body: JsonDict) -> JsonDict:
-        """Заменяет объект целиком, сохраняя status; 404, если его нет."""
+        """Заменяет объект целиком, сохраняя status.
+
+        Как API: 404 — объекта нет; 409 — resourceVersion не совпадает;
+        422 — у Service нет resourceVersion или изменён clusterIP.
+        """
         key = self._key(body)
         self.calls.append(("replace", *key))
-        if key not in self.objects:
+        current = self.objects.get(key)
+        if current is None:
             raise self.error_cls(404, "NotFound")
-        self.objects[key] = dict(
-            body, status=self.objects[key].get("status", {})
-        )
-        return self.objects[key]
-
-    def patch(self, body: JsonDict) -> JsonDict:
-        """Обновляет поля объекта (кроме status); 404, если его нет."""
-        key = self._key(body)
-        self.calls.append(("patch", *key))
-        if key not in self.objects:
-            raise self.error_cls(404, "NotFound")
-        self.objects[key].update(
-            {k: v for k, v in body.items() if k != "status"}
-        )
-        return self.objects[key]
+        rv = body["metadata"].get("resourceVersion")
+        if rv is None and body["kind"] == "Service":
+            raise self.error_cls(422, "resourceVersion must be specified")
+        if rv is not None and rv != current["metadata"]["resourceVersion"]:
+            raise self.error_cls(409, "Conflict")
+        if body["kind"] == "Service" and (body.get("spec") or {}).get(
+            "clusterIP"
+        ) != (current.get("spec") or {}).get("clusterIP"):
+            raise self.error_cls(422, "spec.clusterIP: field is immutable")
+        obj = copy.deepcopy(body)
+        obj["status"] = current.get("status", {})
+        obj["metadata"]["resourceVersion"] = self._next_rv()
+        self.objects[key] = obj
+        return obj
 
     def get(self, kind: str, name: str) -> JsonDict | None:
         """Возвращает объект или None; вызывает status_hook при наличии."""

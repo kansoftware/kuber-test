@@ -183,13 +183,87 @@ class EnsureTest(unittest.TestCase):
         self.assertEqual(la.ensure(body), "created")
         self.assertEqual(la.ensure(body), "replaced")
 
-    def test_service_is_patched_not_replaced(self) -> None:
-        """Существующий Service патчится, а не заменяется."""
+    def test_service_replaced_keeps_cluster_ip(self) -> None:
+        """Service заменяется целиком: старые порты исчезают (M5).
+
+        clusterIP (неизменяемое поле) и resourceVersion переносятся из
+        текущего объекта, иначе API отверг бы replace.
+        """
         la, k8s, _, _ = make()
         body = m.redis_service(la.cfg)
         la.ensure(body)
-        self.assertEqual(la.ensure(body), "patched")
-        self.assertNotIn(("replace", "Service", m.REDIS_NAME), k8s.calls)
+        stored = k8s.objects[("Service", m.REDIS_NAME)]
+        ip = stored["spec"]["clusterIP"]
+        stored["spec"]["ports"].append({"name": "stale", "port": 1})
+        self.assertEqual(la.ensure(body), "replaced")
+        self.assertNotIn(("patch", "Service", m.REDIS_NAME), k8s.calls)
+        new = k8s.objects[("Service", m.REDIS_NAME)]
+        self.assertEqual(new["spec"]["ports"], body["spec"]["ports"])
+        self.assertEqual(new["spec"]["clusterIP"], ip)
+        self.assertNotIn("clusterIP", body["spec"])  # body не изменён
+
+    def test_fake_rejects_blind_service_replace(self) -> None:
+        """Фейк, как API, отвергает replace Service без clusterIP (422)."""
+        la, k8s, _, _ = make()
+        body = m.redis_service(la.cfg)
+        la.ensure(body)
+        with self.assertRaises(launcher.K8sApiError) as cm:
+            k8s.replace(body)
+        self.assertEqual(cm.exception.status, 422)
+
+    def test_carry_over(self) -> None:
+        """carry_over переносит resourceVersion и IP-поля Service."""
+        current = {
+            "kind": "Service",
+            "metadata": {"name": "s", "resourceVersion": "7"},
+            "spec": {
+                "clusterIP": "10.0.0.5",
+                "clusterIPs": ["10.0.0.5"],
+                "ipFamilies": ["IPv4"],
+                "ports": [{"port": 1}],
+            },
+        }
+        body = {
+            "kind": "Service",
+            "metadata": {"name": "s"},
+            "spec": {"ports": [{"port": 2}]},
+        }
+        out = launcher.carry_over(body, current)
+        self.assertEqual(out["metadata"]["resourceVersion"], "7")
+        self.assertEqual(
+            out["spec"],
+            {
+                "clusterIP": "10.0.0.5",
+                "clusterIPs": ["10.0.0.5"],
+                "ipFamilies": ["IPv4"],
+                "ports": [{"port": 2}],
+            },
+        )
+        self.assertEqual(body["metadata"], {"name": "s"})
+        dep = launcher.carry_over(
+            {"kind": "Deployment", "metadata": {"name": "d"}, "spec": {}},
+            {
+                "metadata": {"resourceVersion": "3"},
+                "spec": {"clusterIP": "x"},
+            },
+        )
+        self.assertEqual(dep["spec"], {})
+        self.assertEqual(dep["metadata"]["resourceVersion"], "3")
+
+    def test_recreate_if_deleted_meanwhile(self) -> None:
+        """409, но объект исчез до чтения -> повторный create."""
+        la, k8s, _, _ = make()
+        body = m.redis_deployment(la.cfg)
+        la.ensure(body)
+        real_get = k8s.get
+
+        def vanished(kind: str, name: str) -> JsonDict | None:
+            """Удаляет объект перед чтением (гонка с удалением)."""
+            k8s.objects.pop((kind, name), None)
+            return real_get(kind, name)
+
+        with mock.patch.object(k8s, "get", vanished):
+            self.assertEqual(la.ensure(body), "created")
 
     def test_other_errors_propagate(self) -> None:
         """Ошибки API, кроме 409, пробрасываются наружу."""
@@ -237,12 +311,12 @@ class CreateWorkersTest(unittest.TestCase):
         )
 
     def test_existing_workers_replaced(self) -> None:
-        """Повторное создание заменяет Deployment и патчит Service."""
+        """Повторное создание заменяет и Deployment, и Service."""
         la, k8s, _, _ = make()
         la.create_workers([1])
         la.create_workers([1])
         self.assertIn(("replace", "Deployment", "rt-worker-001"), k8s.calls)
-        self.assertIn(("patch", "Service", "rt-worker-001"), k8s.calls)
+        self.assertIn(("replace", "Service", "rt-worker-001"), k8s.calls)
 
 
 class ScaleTest(unittest.TestCase):
@@ -416,11 +490,7 @@ class BootstrapTest(unittest.TestCase):
         la.bootstrap()
         st = la.bootstrap_status()
         self.assertEqual((st["phase"], st["error"]), ("done", None))
-        mut = [
-            c
-            for c in k8s.calls
-            if c[0] in ("create", "delete", "replace", "patch")
-        ]
+        mut = [c for c in k8s.calls if c[0] in ("create", "delete", "replace")]
         self.assertEqual(
             mut[:4],
             [
@@ -464,7 +534,7 @@ class BootstrapTest(unittest.TestCase):
         la.bootstrap()
         self.assertEqual(la.bootstrap_status()["phase"], "done")
         self.assertIn(("replace", "Deployment", m.REDIS_NAME), k8s.calls)
-        self.assertIn(("patch", "Service", m.REDIS_NAME), k8s.calls)
+        self.assertIn(("replace", "Service", m.REDIS_NAME), k8s.calls)
         i_del = k8s.calls.index(("delete", "Job", m.BUS_INIT_NAME))
         i_create = k8s.calls.index(("create", "Job", m.BUS_INIT_NAME))
         gets_between = [
@@ -997,25 +1067,21 @@ class K8sOpsTest(unittest.TestCase):
             {"propagation_policy": "Background", "_preload_content": False},
         )
 
-    def test_replace_carries_resource_version(self) -> None:
-        """Метод replace переносит resourceVersion, не меняя исходный body."""
-        self.apps.store["d"] = {
-            "metadata": {"name": "d", "resourceVersion": "42"}
+    def test_replace_sends_body_as_is(self) -> None:
+        """Метод replace — один PUT replace_namespaced_* без чтения."""
+        body = {
+            "kind": "Service",
+            "metadata": {"name": "s", "resourceVersion": "42"},
         }
-        body = {"kind": "Deployment", "metadata": {"name": "d"}}
         self.ops.replace(body)
-        name, args, _ = self.apps.calls[-1]
-        self.assertEqual(name, "replace_namespaced_deployment")
-        self.assertEqual(args[:2], ("d", "rt-system"))
-        self.assertEqual(args[2]["metadata"]["resourceVersion"], "42")
-        self.assertNotIn(
-            "resourceVersion", body["metadata"]
-        )  # исходный dict не изменён
+        self.assertEqual(len(self.core.calls), 1)
+        name, args, _ = self.core.calls[-1]
+        self.assertEqual(name, "replace_namespaced_service")
+        self.assertEqual(args, ("s", "rt-system", body))
 
-    def test_patch_service(self) -> None:
-        """Метод patch для Service вызывает patch_namespaced_service."""
-        self.ops.patch({"kind": "Service", "metadata": {"name": "s"}})
-        self.assertEqual(self.core.calls[-1][0], "patch_namespaced_service")
+    def test_no_patch_method(self) -> None:
+        """Патчей нет: K8sOps не умеет patch (RBAC без verb patch)."""
+        self.assertFalse(hasattr(self.ops, "patch"))
 
 
 if __name__ == "__main__":
