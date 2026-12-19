@@ -13,6 +13,7 @@ import multiprocessing
 import os
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -93,6 +94,39 @@ class AppendLineTest(unittest.TestCase):
         writers = [f"p{n}" for n in range(_PROCS)]
         writers += [f"t{n}" for n in range(_THREADS)]
         self.assert_intact(writers)
+
+    def test_threads_of_one_process_are_serialized(self) -> None:
+        """Потоки одного процесса не пишут одновременно (lockf их не делит)."""
+        real_write = os.write
+        guard = threading.Lock()
+        state = {"inside": 0, "max": 0}
+
+        def slow_write(fd: int, data: bytes) -> int:
+            with guard:
+                state["inside"] += 1
+                state["max"] = max(state["max"], state["inside"])
+            try:
+                time.sleep(0.002)
+                return real_write(fd, data)
+            finally:
+                with guard:
+                    state["inside"] -= 1
+
+        def worker(name: str) -> None:
+            for i in range(20):
+                common.append_line(self.path, _line(name, i))
+
+        threads = [
+            threading.Thread(target=worker, args=(f"t{n}",))
+            for n in range(_THREADS)
+        ]
+        with mock.patch.object(os, "write", side_effect=slow_write):
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=30)
+        self.assertEqual(state["max"], 1)
+        self.assertEqual(len(self.read().splitlines()), _THREADS * 20)
 
     def test_lock_released_when_write_fails(self) -> None:
         """Ошибка os.write: исключение проброшено, блокировка снята."""

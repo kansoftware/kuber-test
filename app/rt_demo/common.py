@@ -26,6 +26,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any, Protocol
@@ -41,6 +42,13 @@ _log = logging.getLogger("rt_demo.common")
 
 # Предупреждение о ENOLCK в append_line уже выведено (один раз на процесс).
 _lock_unsupported_warned = False
+
+# Блокировки fcntl.lockf принадлежат процессу, а не потоку: потоки одного
+# процесса ими не разделяются (второй поток «захватывает» уже взятую
+# процессом блокировку, а LOCK_UN одного потока снимает её и у другого).
+# Поэтому append_line держит ещё и этот замок на время open, lockf,
+# write и close.
+_append_lock = threading.Lock()
 
 
 class PubSubLike(Protocol):
@@ -164,6 +172,10 @@ def append_line(path: str, line: str) -> None:
     в протокол и действуют между клиентами. Блокировка снимается в
     ``finally``, даже если запись завершилась ошибкой.
 
+    ``lockf`` действует между процессами, но не между потоками одного
+    процесса, поэтому open, lockf, запись и close выполняются ещё и под
+    модульным ``threading.Lock``.
+
     Если сервер не поддерживает блокировки (``lockf`` → ``ENOLCK``),
     строка пишется без блокировки; предупреждение логируется один раз
     на процесс.
@@ -171,32 +183,35 @@ def append_line(path: str, line: str) -> None:
     global _lock_unsupported_warned
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     data = (line.rstrip("\n") + "\n").encode("utf-8")
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
-    try:
-        locked = True
+    # open/close тоже под замком: закрытие любого fd файла снимает все
+    # lockf-блокировки процесса на нём, в том числе взятую другим потоком.
+    with _append_lock:
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            # Явное начало 0 и длина 0: блокируется весь файл, включая
-            # будущий конец, независимо от текущего смещения fd.
-            fcntl.lockf(fd, fcntl.LOCK_EX, 0, 0, os.SEEK_SET)
-        except OSError as exc:
-            if exc.errno != errno.ENOLCK:
-                raise
-            locked = False
-            if not _lock_unsupported_warned:
-                _lock_unsupported_warned = True
-                _log.warning(
-                    "lockf не поддерживается (%s): %s и дальнейшие "
-                    "строки пишутся без блокировки",
-                    exc,
-                    path,
-                )
-        try:
-            os.write(fd, data)
+            locked = True
+            try:
+                # Явное начало 0 и длина 0: блокируется весь файл, включая
+                # будущий конец, независимо от текущего смещения fd.
+                fcntl.lockf(fd, fcntl.LOCK_EX, 0, 0, os.SEEK_SET)
+            except OSError as exc:
+                if exc.errno != errno.ENOLCK:
+                    raise
+                locked = False
+                if not _lock_unsupported_warned:
+                    _lock_unsupported_warned = True
+                    _log.warning(
+                        "lockf не поддерживается (%s): %s и дальнейшие "
+                        "строки пишутся без блокировки",
+                        exc,
+                        path,
+                    )
+            try:
+                os.write(fd, data)
+            finally:
+                if locked:
+                    fcntl.lockf(fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
         finally:
-            if locked:
-                fcntl.lockf(fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
-    finally:
-        os.close(fd)
+            os.close(fd)
 
 
 def setup_logging(name: str) -> logging.Logger:
