@@ -4,7 +4,7 @@
 
 * :func:`parse_command` — разбор команды из канала rt:commands;
 * :class:`Worker` — состояние и действия worker'а (регистрация,
-  heartbeat, команды, TCP-ответ, остановка);
+  heartbeat, команды, TCP-ответ из кэша, остановка);
 * :func:`make_tcp_server` — TCP-сервер, отвечающий строкой RT-SYSTEM-OK
   (общий дедлайн TCP_DRAIN_TIMEOUT на подключение, не больше
   TCP_MAX_HANDLERS одновременных подключений);
@@ -17,12 +17,14 @@ POD_NAME/NODE_NAME (downward API), REDIS_HOST/REDIS_PORT/SHARED_DIR
 
 - старт: SADD rt:workers, HSET rt:worker:<name>, PUBLISH started,
   строка в events.log;
-- каждые 5 с: SET rt:hb:<name> <ts> EX 15 + строка в workers/<name>.log;
+- каждые 5 с: SET rt:hb:<name> <ts> EX 15 + строка в workers/<name>.log,
+  затем обновление кэша TCP-ответа (PING шины и число файлов workers/);
 - подписка на rt:commands: ping -> PUBLISH pong;
   touch -> файл workers/<name>.touch;
 - LISTEN_PORT>0: TCP-сервер отвечает строкой RT-SYSTEM-OK сразу при
-  подключении; подключение обслуживается не дольше 2 с, одновременно —
-  не больше 16 (лишние закрываются сразу);
+  подключении (bus и shared_files — из кэша, обработчик не обращается
+  к Redis и NFS); подключение обслуживается не дольше 2 с,
+  одновременно — не больше 16 (лишние закрываются сразу);
 - SIGTERM: PUBLISH stopping, SREM, строка в events.log, выход 0.
 
 Недоступность Redis не роняет процесс: запись в общую папку продолжается,
@@ -101,6 +103,12 @@ class Worker:
         self.heartbeat_sec: float = HEARTBEAT_SEC
         self.retry_sec: float = RETRY_SEC
         self.started_iso = common.iso_now()
+        # Кэш для TCP-ответа: обновляется refresh_status() из start() и
+        # heartbeat(), а обработчик TCP читает только его — зависший NFS
+        # или Redis не задерживает ответ и не занимает слоты сервера.
+        self._status_lock = threading.Lock()
+        self._bus_cached = False
+        self._files_cached = 0
 
     # --- пути и строки -------------------------------------------------
     @property
@@ -190,21 +198,29 @@ class Worker:
         except OSError as exc:
             log.warning("не удалось создать %s: %s", self.workers_dir, exc)
         self._write(self.events_log, "started")
-        return self.register()
+        ok = self.register()
+        self.refresh_status()
+        return ok
 
     def heartbeat(self) -> None:
-        """Пишет heartbeat в лог и (при доступной шине) ключ rt:hb:<name>."""
+        """Пишет heartbeat в лог и (при доступной шине) ключ rt:hb:<name>.
+
+        В конце обновляет кэш TCP-ответа (:meth:`refresh_status`).
+        """
         self._write(self.worker_log, "heartbeat")
-        if not self.register():
-            return
         try:
-            self.redis.set(
-                common.hb_key(self.name),
-                str(time.time()),
-                ex=HEARTBEAT_TTL_SEC,
-            )
-        except Exception as exc:  # шина down — файл уже записан
-            log.warning("heartbeat в шину не записан: %s", exc)
+            if not self.register():
+                return
+            try:
+                self.redis.set(
+                    common.hb_key(self.name),
+                    str(time.time()),
+                    ex=HEARTBEAT_TTL_SEC,
+                )
+            except Exception as exc:  # шина down — файл уже записан
+                log.warning("heartbeat в шину не записан: %s", exc)
+        finally:
+            self.refresh_status()
 
     def shutdown(self) -> None:
         """Снимает worker'а с шины и пишет stopping в events.log."""
@@ -284,13 +300,33 @@ class Worker:
         except OSError:
             return 0
 
+    def refresh_status(self) -> None:
+        """Обновляет кэш TCP-ответа: состояние шины и число файлов.
+
+        Вызывается из start() и heartbeat() (основной цикл), а не из
+        обработчика TCP: PING и listdir могут зависнуть вместе с шиной
+        или NFS.
+        """
+        bus = self.bus_ok()
+        files = self.shared_files()
+        with self._status_lock:
+            self._bus_cached = bus
+            self._files_cached = files
+
     def tcp_response(self) -> str:
-        """Строка ответа TCP-клиенту (с переводом строки)."""
-        bus = "ok" if self.bus_ok() else "down"
+        """Строка ответа TCP-клиенту (с переводом строки).
+
+        Берёт только кэш :meth:`refresh_status` — не обращается ни к
+        Redis, ни к общей папке. До первого обновления: bus=down,
+        shared_files=0.
+        """
+        with self._status_lock:
+            bus = "ok" if self._bus_cached else "down"
+            files = self._files_cached
         return (
             f"RT-SYSTEM-OK: Hello from {self.name} "
             f"pod={self.pod} node={self.node} "
-            f"bus={bus} shared_files={self.shared_files()}\n"
+            f"bus={bus} shared_files={files}\n"
         )
 
 

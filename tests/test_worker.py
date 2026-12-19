@@ -18,6 +18,7 @@ import threading
 import time
 import unittest
 from typing import Any
+from unittest import mock
 
 import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
 from fakes import FakeRedis
@@ -312,11 +313,49 @@ class StatusTest(WorkerTestBase):
         self.w.start()
         self.w.heartbeat()
         self.w.handle_command("touch")
+        # touch-файл попадёт в ответ только после обновления кэша
+        self.assertIn("shared_files=1\n", self.w.tcp_response())
+        self.w.heartbeat()
         self.assertEqual(
             self.w.tcp_response(),
             "RT-SYSTEM-OK: Hello from rt-worker-001 pod=pod-a node=node-1"
             " bus=ok shared_files=2\n",
         )
+
+    def test_response_before_refresh(self) -> None:
+        """До первого обновления кэша: bus=down, shared_files=0."""
+        self.assertEqual(
+            self.w.tcp_response(),
+            "RT-SYSTEM-OK: Hello from rt-worker-001 pod=pod-a node=node-1"
+            " bus=down shared_files=0\n",
+        )
+
+    def test_response_uses_cache_only(self) -> None:
+        """tcp_response() не обращается ни к Redis, ни к общей папке."""
+        self.w.start()
+        self.w.heartbeat()
+        expected = self.w.tcp_response()
+        with (
+            mock.patch.object(
+                self.r, "ping", side_effect=AssertionError("ping")
+            ),
+            mock.patch.object(
+                os, "listdir", side_effect=AssertionError("listdir")
+            ),
+        ):
+            self.assertEqual(self.w.tcp_response(), expected)
+        self.assertIn("bus=ok shared_files=1\n", expected)
+
+    def test_heartbeat_refreshes_bus_down(self) -> None:
+        """Heartbeat при упавшей шине обновляет кэш: bus=down."""
+        self.w.start()
+        self.assertIn(" bus=ok ", self.w.tcp_response())
+        self.r.down = True
+        self.w.heartbeat()
+        self.assertIn(" bus=down ", self.w.tcp_response())
+        self.r.down = False
+        self.w.heartbeat()
+        self.assertIn(" bus=ok ", self.w.tcp_response())
 
     def test_response_down_no_dir(self) -> None:
         """Без шины и папки ответ: bus=down, shared_files=0."""
@@ -329,6 +368,7 @@ class StatusTest(WorkerTestBase):
             shared_dir=os.path.join(self.shared, "missing"),
             redis=r,
         )
+        w.refresh_status()
         self.assertEqual(
             w.tcp_response(),
             "RT-SYSTEM-OK: Hello from w pod=p node=n bus=down"
