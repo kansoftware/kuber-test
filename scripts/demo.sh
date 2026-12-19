@@ -2,27 +2,53 @@
 # Пошаговый сценарий демонстрации rt-demo (после scripts/deploy.sh).
 #
 #   scripts/demo.sh             — интерактивно, после каждого шага ждёт Enter
-#   DEMO_AUTO=1 scripts/demo.sh — без пауз и без подтверждения teardown
+#   DEMO_AUTO=1 scripts/demo.sh — без пауз, bootstrap и teardown без подтверждения
 #
-# Шаги: статус → nc 10001..10003 → удаление pod'а и его пересоздание →
-# масштабирование 30→10→20 → broadcast ping/touch → ls /shared из pod'ов на
-# двух разных узлах → teardown.
+# Preflight: фаза bootstrap done, redis-bus Ready, шина ok, worker Deployment'ов =
+# total_workers, живых по heartbeat >= total_workers. Иначе — показать состояние и
+# предложить POST /api/bootstrap (при DEMO_AUTO=1 — да), затем ждать готовности до
+# READY_TIMEOUT с. Не дождались или отказ — выход 1.
+#
+# Шаги: 1 статус → 2 nc 10001..10003 → 3 удаление pod'а и его пересоздание →
+# 4–5 масштабирование 30→10→20 (от фактического числа) → 6–7 broadcast ping/touch →
+# 8 ls /shared из pod'ов на двух разных узлах → 9 teardown.
+#
+# Проверки (✓/✗): шаг 3 — события stopping и started от rt-worker-001; шаги 4–5 —
+# число worker Deployment'ов = цели; шаг 6 — число pong = живым worker'ам; шаг 7 —
+# число touched = живым worker'ам; каждый POST — успешный HTTP-ответ. Новыми
+# считаются только события с seq больше events_seq, запомненного перед командой
+# (старые события из буфера launcher'а не засчитываются). При ✗ сценарий не
+# обрывается; в конце — «Проверок: N, ошибок: M», exit code 1, если были ✗.
+# Время событий выводится в UTC.
 #
 # Переменные:
 #   LAUNCHER_HOST — узел с NodePort launcher'а 10080 (по умолчанию 192.168.122.60)
 #   NODE_IP       — узел для nc на NodePort 10001..10003 (по умолчанию 192.168.122.95)
-#   DEMO_AUTO     — 1 = без пауз
+#   DEMO_AUTO     — 1 = без пауз и подтверждений
+#   DEMO_TEARDOWN — 0 = не удалять демо в конце (по умолчанию 1: удалить; без
+#                   DEMO_AUTO=1 — после подтверждения)
+#   READY_TIMEOUT — ожидание готовности после bootstrap, с (по умолчанию 300)
+#   EVENT_WAIT    — ожидание stopping/started на шаге 3, с (по умолчанию 30)
+#   REPLY_WAIT    — ожидание pong/touched на шагах 6–7, с (по умолчанию 10)
 set -euo pipefail
 
 NS=rt-system
 LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
 NODE_IP="${NODE_IP:-192.168.122.95}"
 DEMO_AUTO="${DEMO_AUTO:-0}"
+DEMO_TEARDOWN="${DEMO_TEARDOWN:-1}"
+READY_TIMEOUT="${READY_TIMEOUT:-300}"
+EVENT_WAIT="${EVENT_WAIT:-30}"
+REPLY_WAIT="${REPLY_WAIT:-10}"
 API="http://${LAUNCHER_HOST}:10080"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 K="kubectl -n $NS"
 
-if [ -t 1 ]; then B=$'\e[1m'; C=$'\e[36m'; Y=$'\e[33m'; N=$'\e[0m'; else B=; C=; Y=; N=; fi
+if [ -t 1 ]; then
+    B=$'\e[1m'; C=$'\e[36m'; Y=$'\e[33m'; G=$'\e[32m'; R=$'\e[31m'; N=$'\e[0m'
+else
+    B=; C=; Y=; G=; R=; N=
+fi
 
 STEP=0
 step() {
@@ -39,12 +65,55 @@ pause() {
     [ "$DEMO_AUTO" = "1" ] && return 0
     read -r -p "--- Enter — следующий шаг (Ctrl+C — выход) ---" _ || true
 }
+
+# check <описание> <условие> — условие (строка для eval) истинно → ✓, иначе ✗.
+# Всегда возвращает 0: ✗ копятся в FAILS и не обрывают сценарий.
+CHECKS=0
+FAILS=0
+FAILED=()
+check() {
+    CHECKS=$((CHECKS + 1))
+    if eval "$2"; then
+        printf '%s✓ %s%s\n' "$G" "$1" "$N"
+    else
+        FAILS=$((FAILS + 1))
+        FAILED+=("$1")
+        printf '%s✗ %s%s\n' "$R" "$1" "$N"
+    fi
+}
+# Итог проверок; exit code 1, если были ✗.
+finish() {
+    printf '\n%sПроверок: %d, ошибок: %d%s\n' "$B" "$CHECKS" "$FAILS" "$N"
+    local f
+    for f in "${FAILED[@]}"; do
+        printf '%s  ✗ %s%s\n' "$R" "$f" "$N"
+    done
+    [ "$FAILS" -eq 0 ] || exit 1
+    exit 0
+}
+
 # Изменяющие запросы к API шлют заголовок X-RT-Demo: 1, иначе launcher ответит 403
 # (защита от CSRF, не аутентификация).
-post() {  # post <путь> [json]
-    curl -fsS --max-time 60 -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' \
-        -d "${2:-{\}}" "$API$1"
-    echo
+# post <путь> [json] — печатает тело ответа; код 1, если нет ответа или HTTP не 2xx.
+post() {
+    local out code
+    out=$(curl -sS --max-time 60 -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' \
+        -d "${2:-{\}}" -w '\n%{http_code}' "$API$1") || { echo "(нет ответа от launcher'а)"; return 1; }
+    code=${out##*$'\n'}
+    printf '%s\n' "${out%$'\n'*}"
+    case "$code" in
+        2??) return 0 ;;
+        *) printf '%s(HTTP %s)%s\n' "$Y" "$code" "$N"; return 1 ;;
+    esac
+}
+# post_ok <путь> [json] — post с показом команды и проверкой: ошибка curl/HTTP — ✗.
+# Возвращает код post (вызывать в if или с ||, иначе set -e оборвёт сценарий).
+post_ok() {
+    local rc=0
+    printf '%s$ post %s %s%s\n' "$C" "$1" "${2:-}" "$N"
+    post "$@" || rc=$?
+    check "POST $1 выполнен" "[ $rc -eq 0 ]"
+    return "$rc"
 }
 # live_pods <селектор> — "имя узел фаза" для pod'ов, которые не удаляются
 # (Terminating pod тоже имеет phase Running, поэтому фильтруем по deletionTimestamp).
@@ -56,10 +125,12 @@ worker_deploy_count() {
     # || true: временная ошибка kubectl не должна обрывать сценарий (set -e + pipefail)
     { $K get deploy -l rt-demo/role=worker --no-headers 2>/dev/null || true; } | wc -l
 }
+api_status() { curl -fsS --max-time 15 "$API/api/status"; }
 
 # Краткая сводка /api/status.
+# shellcheck disable=SC2329  # вызывается через run (eval)
 status_summary() {
-    curl -fsS --max-time 15 "$API/api/status" | python3 -c '
+    api_status | python3 -c '
 import collections, json, sys
 s = json.load(sys.stdin)
 b = s.get("bootstrap") or {}
@@ -81,25 +152,121 @@ if s.get("k8s_error"):
 '
 }
 
-# Последние события шины: events [тип,...] [worker] [сколько]
-events() {
-    curl -fsS --max-time 15 "$API/api/status" | python3 -c '
-import json, sys, time
-types = set(filter(None, sys.argv[1].split(",")))
-worker = sys.argv[2]
-limit = int(sys.argv[3])
-evs = json.load(sys.stdin).get("events") or []
-out = [e for e in evs
-       if (not types or e.get("type") in types) and (not worker or e.get("worker") == worker)]
-for e in reversed(out[:limit]):
-    ts = time.strftime("%H:%M:%S", time.localtime(float(e.get("ts") or 0)))
-    print("%s %-9s %-14s pod=%s node=%s" % (ts, e.get("type", "?"), e.get("worker", ""),
-                                            e.get("pod", ""), e.get("node", "")))
-print(f"(показано {min(len(out), limit)} из {len(out)})")
-' "${1:-}" "${2:-}" "${3:-15}"
+# seq_now — events_seq из /api/status (seq последнего события; 0, если событий нет).
+seq_now() {
+    { api_status || true; } | python3 -c '
+import json, sys
+try:
+    print(int(json.load(sys.stdin).get("events_seq") or 0))
+except ValueError:
+    print("# статус launcher'"'"'а недоступен: events_seq считается 0", file=sys.stderr)
+    print(0)
+'
 }
 
-# --- проверки -----------------------------------------------------------------------
+# Разбор событий из /api/status. Аргументы: режим (show|count), seq, типы через
+# запятую, worker, сколько показать. Новые — события с seq > заданного. Если
+# events_seq меньше заданного, launcher перезапущен (нумерация началась заново) —
+# новыми считаются все события буфера.
+read -r -d '' EV_PY <<'EOF' || true
+import json, sys, time
+mode, since = sys.argv[1], int(sys.argv[2] or 0)
+types = set(filter(None, sys.argv[3].split(",")))
+worker, limit = sys.argv[4], int(sys.argv[5] or 25)
+try:
+    s = json.load(sys.stdin)
+except ValueError:
+    print("# статус launcher'а недоступен", file=sys.stderr)
+    print(0 if mode == "count" else "(событий нет: статус недоступен)")
+    sys.exit(0)
+cur = int(s.get("events_seq") or 0)
+evs = s.get("events") or []
+if cur < since:
+    if mode == "show":
+        print("# launcher перезапущен (events_seq %d < %d): все события буфера считаются новыми"
+              % (cur, since), file=sys.stderr)
+    since = 0
+new = [e for e in evs if int(e.get("seq") or 0) > since]
+if mode == "show" and since and new and min(int(e.get("seq") or 0) for e in new) > since + 1:
+    print("# часть новых событий уже вытеснена из буфера launcher'а", file=sys.stderr)
+out = [e for e in new
+       if (not types or e.get("type") in types) and (not worker or e.get("worker") == worker)]
+if mode == "count":
+    print(len({e.get("worker") for e in out}))
+else:
+    for e in reversed(out[:limit]):
+        ts = time.strftime("%H:%M:%S", time.gmtime(float(e.get("ts") or 0)))
+        print("%s UTC #%-5s %-9s %-14s pod=%s node=%s" % (
+            ts, e.get("seq", "?"), e.get("type", "?"), e.get("worker", ""),
+            e.get("pod", ""), e.get("node", "")))
+    print("(новых событий: показано %d из %d; время UTC)" % (min(len(out), limit), len(out)))
+EOF
+# events_since <seq> [типы,...] [worker] [сколько] — новые события шины (время UTC).
+# shellcheck disable=SC2329  # вызывается через run (eval)
+events_since() {
+    { api_status || true; } | python3 -c "$EV_PY" show "$1" "${2:-}" "${3:-}" "${4:-25}"
+}
+# count_since <seq> <типы,...> [worker] — число разных worker'ов с новыми событиями.
+count_since() {
+    { api_status || true; } | python3 -c "$EV_PY" count "$1" "${2:-}" "${3:-}" 0
+}
+alive_count() {
+    { api_status || true; } | python3 -c '
+import json, sys
+try:
+    print(len(json.load(sys.stdin).get("workers_alive") or []))
+except ValueError:
+    print(0)
+'
+}
+
+# ready_state — печатает невыполненные условия готовности; код 0 — всё готово.
+# Строка «bootstrap выполняется» — bootstrap уже идёт (запускать не нужно).
+ready_state() {
+    local rr
+    rr=$({ $K get deploy redis-bus -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true; })
+    { api_status || true; } | python3 -c '
+import json, sys
+bus_ready = int(sys.argv[1] or 0)
+try:
+    s = json.load(sys.stdin)
+except ValueError:
+    print("статус launcher'"'"'а недоступен")
+    sys.exit(1)
+b = s.get("bootstrap") or {}
+total = int(s.get("total_workers") or 0)
+deps = len(s.get("worker_deployments") or [])
+alive = len(s.get("workers_alive") or [])
+bad = []
+if b.get("running"):
+    bad.append("bootstrap выполняется (фаза %s)" % b.get("phase"))
+elif b.get("phase") != "done":
+    bad.append("фаза bootstrap: %s (нужна done)" % b.get("phase"))
+if bus_ready < 1:
+    bad.append("redis-bus не Ready")
+if s.get("bus") != "ok":
+    bad.append("шина: %s" % s.get("bus"))
+if deps != total:
+    bad.append("worker Deployment'"'"'ов: %d (нужно %d)" % (deps, total))
+if alive < total:
+    bad.append("живых по heartbeat: %d (нужно >= %d)" % (alive, total))
+print("\n".join(bad))
+sys.exit(1 if bad else 0)
+' "${rr:-0}"
+}
+# wait_ready <таймаут> — ждать готовности; код 1, если не дождались.
+wait_ready() {
+    local deadline=$((SECONDS + $1)) state prev=
+    while :; do
+        state=$(ready_state) && return 0
+        [ "$state" != "$prev" ] && printf '  не готово: %s\n' "${state//$'\n'/; }"
+        prev=$state
+        [ "$SECONDS" -ge "$deadline" ] && return 1
+        sleep 5
+    done
+}
+
+# --- проверки окружения ------------------------------------------------------------
 command -v kubectl >/dev/null || { echo "ОШИБКА: kubectl не найден" >&2; exit 1; }
 command -v curl >/dev/null || { echo "ОШИБКА: curl не найден" >&2; exit 1; }
 curl -fsS --max-time 5 "$API/healthz" >/dev/null \
@@ -110,6 +277,41 @@ note "Chrome/Edge/Firefox блокируют порт 10080 (ERR_UNSAFE_PORT); c
 note "Для браузера: kubectl -n $NS port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080"
 note "  и открыть http://<адрес этой машины>:8080/; или Chrome --explicitly-allowed-ports=10080;"
 note "  или Firefox about:config: network.security.ports.banned.override = 10080 (подробнее в README)"
+note "Время в выводе — UTC; сейчас $(date -u '+%Y-%m-%d %H:%M:%S') UTC"
+
+# --- preflight ------------------------------------------------------------------------
+printf '\n%s========== Проверка готовности (preflight) ==========%s\n' "$B" "$N"
+if state=$(ready_state); then
+    note "готово: bootstrap done, redis-bus Ready, шина ok, все worker'ы живы"
+else
+    note "демо не готово:"
+    printf '  - %s\n' "${state//$'\n'/$'\n'  - }"
+    run "status_summary"
+    if [[ "$state" == "bootstrap выполняется"* ]]; then
+        note "bootstrap уже идёт — ждём его завершения"
+    else
+        if [ "$DEMO_AUTO" = "1" ]; then
+            answer=y
+            note "DEMO_AUTO=1: запускаем bootstrap без подтверждения"
+        else
+            read -r -p "Запустить bootstrap (POST /api/bootstrap)? [y/N] " answer || answer=
+        fi
+        case "$answer" in
+            y|Y|yes|д|Д|да) ;;
+            *) echo "ОШИБКА: демо не готово, bootstrap не запущен" >&2; exit 1 ;;
+        esac
+        printf '%s$ post /api/bootstrap%s\n' "$C" "$N"
+        # 409 «bootstrap уже выполняется» — тоже годится: просто ждём.
+        post /api/bootstrap || note "bootstrap не запущен (см. ответ выше) — всё равно ждём готовности"
+    fi
+    note "ждём готовности (до ${READY_TIMEOUT} с)"
+    if ! wait_ready "$READY_TIMEOUT"; then
+        run "status_summary"
+        echo "ОШИБКА: демо не готово за ${READY_TIMEOUT} с" >&2
+        exit 1
+    fi
+    note "готово"
+fi
 pause
 
 # --- 1. статус ----------------------------------------------------------------------
@@ -132,41 +334,69 @@ pause
 # --- 3. удаление pod'а -----------------------------------------------------------------
 step "Самовосстановление: удаляем pod worker'а rt-worker-001"
 OLD_POD=$(live_pods app=rt-worker-001 | awk '$3 == "Running" {print $1; exit}')
+n_stop=0; n_start=0
 if [ -z "$OLD_POD" ]; then
-    note "pod rt-worker-001 не найден — шаг пропущен"
+    note "Running pod rt-worker-001 не найден"
+    check "Running pod rt-worker-001 найден" false
 else
     run "$K get pods -l app=rt-worker-001 -o wide"
-    run "post /api/pods/$OLD_POD/delete"
-    note "Deployment создаёт новый pod; ждём, пока он станет Running (до 60 с)"
-    deadline=$((SECONDS + 60))
-    while :; do
-        { $K get pods -l app=rt-worker-001 -o wide --no-headers 2>/dev/null || true; } | sed 's/^/  /'
-        new_running=$(live_pods app=rt-worker-001 | awk -v old="$OLD_POD" '$1 != old && $3 == "Running" {print $1; exit}')
-        [ -n "$new_running" ] && break
-        [ "$SECONDS" -ge "$deadline" ] && { note "новый pod ещё не Running"; break; }
-        echo "  ---"
-        sleep 3
-    done
-    [ -n "${new_running:-}" ] && note "старый pod: $OLD_POD, новый pod: $new_running"
-    sleep 2
-    note "События шины по rt-worker-001: stopping (старый pod) и started (новый)"
-    run "events stopping,started rt-worker-001 6"
+    seq0=$(seq_now)
+    if post_ok "/api/pods/$OLD_POD/delete"; then
+        note "Deployment создаёт новый pod; ждём, пока он станет Running (до 60 с)"
+        deadline=$((SECONDS + 60))
+        while :; do
+            { $K get pods -l app=rt-worker-001 -o wide --no-headers 2>/dev/null || true; } | sed 's/^/  /'
+            new_running=$(live_pods app=rt-worker-001 | awk -v old="$OLD_POD" '$1 != old && $3 == "Running" {print $1; exit}')
+            [ -n "$new_running" ] && break
+            [ "$SECONDS" -ge "$deadline" ] && { note "новый pod ещё не Running"; break; }
+            echo "  ---"
+            sleep 3
+        done
+        [ -n "${new_running:-}" ] && note "старый pod: $OLD_POD, новый pod: $new_running"
+        note "ждём события шины по rt-worker-001 после seq $seq0: stopping (старый pod) и started (новый), до ${EVENT_WAIT} с"
+        deadline=$((SECONDS + EVENT_WAIT))
+        while :; do
+            n_stop=$(count_since "$seq0" stopping rt-worker-001)
+            n_start=$(count_since "$seq0" started rt-worker-001)
+            [ "$n_stop" -ge 1 ] && [ "$n_start" -ge 1 ] && break
+            [ "$SECONDS" -ge "$deadline" ] && break
+            sleep 2
+        done
+        run "events_since $seq0 stopping,started rt-worker-001 6"
+    fi
+    check "событие stopping от rt-worker-001 (старый pod)" "[ $n_stop -ge 1 ]"
+    check "событие started от rt-worker-001 (новый pod)" "[ $n_start -ge 1 ]"
 fi
 pause
 
-# --- 4. масштабирование ---------------------------------------------------------------
+# --- 4–5. масштабирование ---------------------------------------------------------------
+# scale_to <n> — POST /api/workers, ожидание n Deployment'ов (до 120 с) и n живых
+# по heartbeat (до 60 с); проверка: Deployment'ов = n.
 scale_to() {
-    local n=$1 deadline cnt prev=
-    run "post /api/workers '{\"count\": $n}'"
-    deadline=$((SECONDS + 120))
-    while :; do
-        cnt=$(worker_deploy_count)
-        [ "$cnt" != "$prev" ] && echo "  worker Deployment'ов: $cnt (цель $n)"
-        prev=$cnt
-        [ "$cnt" -eq "$n" ] && break
-        [ "$SECONDS" -ge "$deadline" ] && { note "цель не достигнута за 120 с"; break; }
-        sleep 2
-    done
+    local n=$1 deadline cnt prev='' alive
+    if post_ok /api/workers "{\"count\": $n}"; then
+        deadline=$((SECONDS + 120))
+        while :; do
+            cnt=$(worker_deploy_count)
+            [ "$cnt" != "$prev" ] && echo "  worker Deployment'ов: $cnt (цель $n)"
+            prev=$cnt
+            [ "$cnt" -eq "$n" ] && break
+            [ "$SECONDS" -ge "$deadline" ] && { note "цель не достигнута за 120 с"; break; }
+            sleep 2
+        done
+        note "ждём, пока живых по heartbeat станет $n (до 60 с)"
+        deadline=$((SECONDS + 60)); prev=
+        while :; do
+            alive=$(alive_count)
+            [ "$alive" != "$prev" ] && echo "  живых по heartbeat: $alive (цель $n)"
+            prev=$alive
+            [ "$alive" -eq "$n" ] && break
+            [ "$SECONDS" -ge "$deadline" ] && { note "живых $alive, а не $n, за 60 с"; break; }
+            sleep 2
+        done
+    fi
+    cnt=$(worker_deploy_count)
+    check "worker Deployment'ов: $cnt (цель $n)" "[ $cnt -eq $n ]"
 }
 step "Масштабирование: $(worker_deploy_count) → 10 worker'ов"
 note "launcher удаляет лишние Deployment'ы и Service'ы с конца"
@@ -174,30 +404,44 @@ scale_to 10
 run "$K get deploy -l rt-demo/role=worker"
 pause
 
-step "Масштабирование: 10 → 20 worker'ов"
+step "Масштабирование: $(worker_deploy_count) → 20 worker'ов"
 note "launcher создаёт недостающие Deployment'ы пачками"
 scale_to 20
 run "$K get deploy -l rt-demo/role=worker"
-note "через несколько секунд новые pod'ы станут Running:"
-sleep 5
 run "$K get pods -l rt-demo/role=worker -o wide"
 pause
 
-# --- 5. broadcast -------------------------------------------------------------------------
+# --- 6–7. broadcast ----------------------------------------------------------------------
+# broadcast_check <команда> <тип ответа> — broadcast и проверка: ответов (разных
+# worker'ов, только новые события) = живым по heartbeat перед командой.
+broadcast_check() {
+    local cmd=$1 reply=$2 seq0 alive got=0 deadline
+    alive=$(alive_count)
+    seq0=$(seq_now)
+    note "живых worker'ов по heartbeat: $alive; ждём $reply от каждого (до ${REPLY_WAIT} с, события после seq $seq0)"
+    if post_ok /api/bus/broadcast "{\"cmd\": \"$cmd\"}"; then
+        deadline=$((SECONDS + REPLY_WAIT))
+        while :; do
+            got=$(count_since "$seq0" "$reply")
+            [ "$got" -ge "$alive" ] && break
+            [ "$SECONDS" -ge "$deadline" ] && break
+            sleep 1
+        done
+        run "events_since $seq0 $reply '' 25"
+    fi
+    check "$reply: $got из $alive живых worker'ов" "[ $alive -gt 0 ] && [ $got -eq $alive ]"
+}
 step "Шина Redis: broadcast ping — каждый worker отвечает pong"
-run "post /api/bus/broadcast '{\"cmd\": \"ping\"}'"
-sleep 2
-run "events pong '' 25"
+broadcast_check ping pong
 pause
 
 step "Шина Redis: broadcast touch — каждый worker создаёт файл в общей папке"
-run "post /api/bus/broadcast '{\"cmd\": \"touch\"}'"
-sleep 2
-run "events touched '' 5"
+broadcast_check touch touched
+note "время файлов в pod'е — UTC"
 run "$K exec deploy/rt-launcher -- sh -c 'ls -l /shared/workers/*.touch'"
 pause
 
-# --- 6. общая папка с двух узлов ------------------------------------------------------
+# --- 8. общая папка с двух узлов ------------------------------------------------------
 step "Общая папка (NFS, ReadWriteMany): ls /shared/workers из pod'ов на двух разных узлах"
 POD_A=; NODE_A=; POD_B=; NODE_B=
 while read -r pod node phase; do
@@ -221,15 +465,20 @@ else
 fi
 pause
 
-# --- 7. teardown ------------------------------------------------------------------------
+# --- 9. teardown ------------------------------------------------------------------------
 step "Удаление демо (scripts/teardown.sh)"
+if [ "$DEMO_TEARDOWN" = "0" ]; then
+    note "DEMO_TEARDOWN=0: teardown пропущен. Удалить позже: scripts/teardown.sh"
+    finish
+fi
 if [ "$DEMO_AUTO" != "1" ]; then
     read -r -p "Удалить всё демо из кластера? [y/N] " answer || answer=
     case "$answer" in
         y|Y|yes|д|Д|да) ;;
-        *) note "teardown пропущен. Удалить позже: scripts/teardown.sh"; exit 0 ;;
+        *) note "teardown пропущен. Удалить позже: scripts/teardown.sh"; finish ;;
     esac
 fi
 run "\"$ROOT/scripts/teardown.sh\""
 run "kubectl get ns $NS"
 note "Демонстрация завершена"
+finish

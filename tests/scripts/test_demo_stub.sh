@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+# Stub-прогон scripts/demo.sh и scripts/teardown.sh без кластера.
+#
+#   tests/scripts/test_demo_stub.sh        — все сценарии; exit 0, если все прошли
+#   STUB_VERBOSE=1 tests/scripts/test_demo_stub.sh — плюс полный вывод каждого прогона
+#
+# На PATH кладутся фейковые curl, kubectl и nc. Фейковый curl (python3) отвечает
+# как launcher по состоянию из $STATE (JSON): /healthz, GET /api/status
+# (bootstrap, bus, worker_deployments, workers_alive, events с seq, events_seq),
+# POST /api/bootstrap, /api/workers, /api/pods/<pod>/delete, /api/bus/broadcast,
+# /api/teardown. Фейковый kubectl читает то же состояние (redis-bus readyReplicas,
+# worker Deployment'ы, pod'ы rt-worker-001 и worker'ов на двух узлах, logs).
+#
+# Сценарии (из плана, задача 4–5):
+#   а  всё готово — все ✓, exit 0 (с teardown: лог launcher'а сохранён)
+#   б  шина down (фаза torn-down) — preflight предлагает bootstrap; при DEMO_AUTO=1
+#      bootstrap запускается, демо доходит до конца, exit 0
+#   б2 шина down, ответ «N» на вопрос о bootstrap — exit 1
+#   б3 шина down, bootstrap не помогает — exit 1 по таймауту готовности
+#   в  broadcast → 503 — ✗, exit 1
+#   г  в буфере launcher'а старые stopping/started/pong/touched, новых нет —
+#      старые не засчитываются: ✗, exit 1
+#   д  launcher перезапущен между запоминанием seq и ответами (events_seq меньше
+#      запомненного) — новые события засчитываются, exit 0
+#   teardown: логи сохраняются в LOG_DIR; kubectl logs падает — предупреждение,
+#      teardown продолжается, exit 0
+# Условия expect вычисляются через eval позже, поэтому в одинарных кавычках.
+# shellcheck disable=SC2016,SC2034  # переменные используются в eval-условиях expect
+set -uo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+BIN="$WORK/bin"
+mkdir -p "$BIN"
+export STATE="$WORK/state.json"
+
+# --- фейковый curl (launcher) ---------------------------------------------------------
+cat >"$BIN/curl" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys, time
+
+args = sys.argv[1:]
+method, data, wfmt, ofile, url, fail = "GET", None, None, None, None, False
+i = 0
+while i < len(args):
+    a = args[i]
+    if a in ("-X", "-H", "-d", "-w", "-o", "--max-time"):
+        v = args[i + 1]
+        i += 2
+        if a == "-X":
+            method = v
+        elif a == "-d":
+            data = v
+        elif a == "-w":
+            wfmt = v
+        elif a == "-o":
+            ofile = v
+        continue
+    if a.startswith("-") and not a.startswith("--"):
+        fail = fail or "f" in a
+    elif not a.startswith("-"):
+        url = a
+    i += 1
+
+path = url.split(":10080", 1)[1] if url and ":10080" in url else "/"
+st = json.load(open(os.environ["STATE"]))
+
+
+def add_event(type_, worker, pod="", node="node-a"):
+    st["seq"] += 1
+    st["events"].append({"type": type_, "worker": worker, "pod": pod,
+                         "node": node, "ts": time.time(), "seq": st["seq"]})
+    st["events"] = st["events"][-50:]
+
+
+def workers(n):
+    return ["rt-worker-%03d" % k for k in range(1, n + 1)]
+
+
+def ready():
+    st.update(phase="done", running=False, bus="ok", redis_ready=1,
+              deps=st["total"], alive=st["total"])
+
+
+code, body = 200, {}
+if path == "/healthz":
+    body = {"ok": True}
+elif path == "/api/status":
+    evs = list(reversed(st["events"]))
+    body = {
+        "namespace": "rt-system", "total_workers": st["total"],
+        "bootstrap": {"phase": st["phase"], "running": st["running"]},
+        "pods": [], "worker_deployments": workers(st["deps"]),
+        "k8s_error": None, "bus": st["bus"],
+        "workers_alive": workers(st["alive"]) if st["bus"] == "ok" else [],
+        "events": evs, "events_seq": evs[0]["seq"] if evs else 0,
+        "shared": {"dir": "/shared", "files": [], "available": True},
+    }
+elif method == "POST" and path == "/api/bootstrap":
+    st["bootstrap_calls"] = st.get("bootstrap_calls", 0) + 1
+    if st.get("bootstrap_works", True):
+        ready()
+    code, body = 202, {"started": True}
+elif method == "POST" and path == "/api/workers":
+    if not st["redis_ready"]:
+        code, body = 409, {"error": "шина не развёрнута, выполните POST /api/bootstrap"}
+    else:
+        n = json.loads(data)["count"]
+        st["deps"] = st["alive"] = n
+        body = {"count": n}
+elif method == "POST" and path.startswith("/api/pods/"):
+    old = "rt-worker-001-g%d" % st["gen"]
+    st["gen"] += 1
+    if st.get("pod_events", True):
+        add_event("stopping", "rt-worker-001", old)
+        add_event("started", "rt-worker-001", "rt-worker-001-g%d" % st["gen"], "node-b")
+    body = {"deleted": old}
+elif method == "POST" and path == "/api/bus/broadcast":
+    cmd = json.loads(data)["cmd"]
+    if st.get("broadcast_code", 200) != 200:
+        code = st["broadcast_code"]
+        body = {"error": "шина недоступна: down; если шина не развёрнута, выполните POST /api/bootstrap"}
+    else:
+        if st.get("restart_on_broadcast"):  # один перезапуск launcher'а
+            st["seq"], st["events"], st["restart_on_broadcast"] = 0, [], False
+        if st.get("replies", True):
+            for w in workers(st["alive"]):
+                add_event("pong" if cmd == "ping" else "touched", w)
+        body = {"cmd": cmd, "receivers": st["alive"]}
+elif method == "POST" and path == "/api/teardown":
+    body = {"deleted": {}}
+else:
+    code, body = 404, {"error": "not found"}
+
+json.dump(st, open(os.environ["STATE"], "w"))
+text = json.dumps(body, ensure_ascii=False)
+if fail and code >= 400:
+    sys.stderr.write("curl: (22) The requested URL returned error: %d\n" % code)
+    sys.exit(22)
+if ofile:
+    open(ofile, "w").write(text)
+else:
+    sys.stdout.write(text)
+if wfmt:
+    sys.stdout.write(wfmt.replace("\\n", "\n").replace("%{http_code}", str(code)))
+PYEOF
+
+# --- фейковый kubectl -----------------------------------------------------------------
+cat >"$BIN/kubectl" <<'PYEOF'
+#!/usr/bin/env python3
+import json, os, sys
+
+a = sys.argv[1:]
+if a[:2] == ["-n", "rt-system"]:
+    a = a[2:]
+st = json.load(open(os.environ["STATE"]))
+s = " ".join(a)
+if a[:1] == ["logs"]:
+    if os.environ.get("STUB_LOGS_FAIL"):
+        sys.stderr.write("error: deployments.apps \"rt-launcher\" not found\n")
+        sys.exit(1)
+    print("2026-12-19T16:00:00.000000000Z launcher: старт")
+    print("2026-12-19T16:00:01.000000000Z launcher: bootstrap done")
+elif s.startswith("get deploy redis-bus"):
+    print(st["redis_ready"] or "", end="")
+elif s.startswith("get deploy -l rt-demo/role=worker --no-headers"):
+    for k in range(1, st["deps"] + 1):
+        print("rt-worker-%03d   1/1   1   1   1m" % k)
+elif s.startswith("get pods -l app=rt-worker-001 -o jsonpath"):
+    print("rt-worker-001-g%d|node-b|Running|" % st["gen"])
+elif s.startswith("get pods -l rt-demo/role=worker -o jsonpath"):
+    for k in range(1, st["deps"] + 1):
+        print("rt-worker-%03d-x|node-%s|Running|" % (k, "ab"[k % 2]))
+elif s.startswith("get pods --no-headers"):
+    pass  # teardown: pod'ов не осталось
+elif s.startswith("get namespace") or s.startswith("delete") or s.startswith("get ns"):
+    pass
+else:
+    print("[stub kubectl] " + s)
+PYEOF
+
+printf '#!/bin/sh\necho "RT-SYSTEM-OK stub"\n' >"$BIN/nc"
+chmod +x "$BIN/curl" "$BIN/kubectl" "$BIN/nc"
+
+# state <json-переопределения> — исходное состояние «всё готово» + переопределения.
+state() {
+    python3 - "$1" >"$STATE" <<'PYEOF'
+import json, sys
+st = {"total": 30, "phase": "done", "running": False, "bus": "ok", "redis_ready": 1,
+      "deps": 30, "alive": 30, "gen": 1, "seq": 0, "events": []}
+st.update(json.loads(sys.argv[1]))
+print(json.dumps(st))
+PYEOF
+}
+# Старые события (будто из прошлого прогона): stopping/started rt-worker-001 и
+# pong/touched от 30 worker'ов, seq 1..62.
+OLD_EVENTS=$(python3 -c '
+import json
+ev = [{"type": "stopping", "worker": "rt-worker-001"}, {"type": "started", "worker": "rt-worker-001"}]
+for t in ("pong", "touched"):
+    ev += [{"type": t, "worker": "rt-worker-%03d" % k} for k in range(1, 31)]
+ev = ev[-50:]
+for i, e in enumerate(ev, 13):
+    e.update(seq=i, ts=1766000000 + i, pod="old", node="node-a")
+print(json.dumps({"events": ev, "seq": ev[-1]["seq"]}))')
+
+PASS=0; FAIL=0
+# run_demo <имя> <stdin> [VAR=знач ...] — прогон demo.sh; вывод в $WORK/<имя>.out, код в RC.
+run_demo() {
+    local name=$1 input=$2; shift 2
+    env PATH="$BIN:$PATH" LOG_DIR="$WORK" DEMO_TEARDOWN=0 EVENT_WAIT=2 REPLY_WAIT=2 READY_TIMEOUT=6 \
+        LAUNCHER_HOST=stub "$@" bash "$ROOT/scripts/demo.sh" <<<"$input" >"$WORK/$name.out" 2>&1
+    RC=$?
+    if [ "${STUB_VERBOSE:-0}" = "1" ]; then
+        echo "----- $name (rc=$RC) -----"; cat "$WORK/$name.out"
+    fi
+}
+# expect <описание> <условие> — проверка харнесса.
+expect() {
+    if eval "$2"; then
+        PASS=$((PASS + 1)); echo "  ok   $1"
+    else
+        FAIL=$((FAIL + 1)); echo "  FAIL $1"
+    fi
+}
+has() { grep -qF -- "$2" "$WORK/$1.out"; }
+
+echo "(а) всё готово, с teardown"
+state '{}'
+run_demo a "" DEMO_AUTO=1 DEMO_TEARDOWN=1
+expect "exit 0" '[ $RC -eq 0 ]'
+expect "preflight: готово" 'has a "готово: bootstrap done"'
+expect "нет ✗" '! has a "✗"'
+expect "итог Проверок: 11, ошибок: 0" 'has a "Проверок: 11, ошибок: 0"'
+expect "stopping/started ✓" 'has a "✓ событие stopping" && has a "✓ событие started"'
+expect "масштабирование 30 → 10 и 10 → 20" 'has a "Масштабирование: 30 → 10" && has a "Масштабирование: 10 → 20"'
+expect "Deployment'ов = цели ✓" 'has a "✓ worker Deployment'"'"'ов: 10 (цель 10)" && has a "✓ worker Deployment'"'"'ов: 20 (цель 20)"'
+expect "pong 20 из 20 ✓, touched 20 из 20 ✓" 'has a "✓ pong: 20 из 20" && has a "✓ touched: 20 из 20"'
+expect "время событий с пометкой UTC" 'grep -qE "^[0-9]{2}:[0-9]{2}:[0-9]{2} UTC #" "$WORK/a.out"'
+expect "bootstrap не запускался" '! has a "post /api/bootstrap"'
+expect "teardown сохранил лог launcher'а" 'ls "$WORK"/rt-launcher-*Z.log >/dev/null 2>&1 && grep -q "bootstrap done" "$WORK"/rt-launcher-*Z.log'
+rm -f "$WORK"/rt-launcher-*.log
+
+echo "(б) шина down (torn-down), DEMO_AUTO=1 — bootstrap и дальше всё ✓"
+state '{"phase": "torn-down", "bus": "down: connection refused", "redis_ready": 0, "deps": 0, "alive": 0}'
+run_demo b "" DEMO_AUTO=1
+expect "exit 0" '[ $RC -eq 0 ]'
+expect "показано состояние: фаза torn-down" 'has b "фаза bootstrap: torn-down (нужна done)"'
+expect "показано: redis-bus не Ready, шина down" 'has b "redis-bus не Ready" && has b "шина: down: connection refused"'
+expect "предложен и выполнен POST /api/bootstrap" 'has b "post /api/bootstrap" && has b "\"started\": true"'
+expect "после bootstrap — готово, ошибок 0" 'has b "Проверок: 11, ошибок: 0"'
+
+echo "(б2) шина down, интерактивно, ответ N"
+state '{"phase": "torn-down", "bus": "down: connection refused", "redis_ready": 0, "deps": 0, "alive": 0}'
+run_demo b2 "n"
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "вопрос о bootstrap и отказ" 'has b2 "bootstrap не запущен"'
+expect "шаги не выполнялись" '! has b2 "Шаг 1."'
+
+echo "(б3) шина down, bootstrap не помогает — таймаут готовности"
+state '{"phase": "torn-down", "bus": "down: connection refused", "redis_ready": 0, "deps": 0, "alive": 0, "bootstrap_works": false}'
+run_demo b3 "" DEMO_AUTO=1
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "сообщение о таймауте" 'has b3 "демо не готово за 6 с"'
+expect "шаги не выполнялись" '! has b3 "Шаг 1."'
+
+echo "(в) broadcast → 503"
+state '{"broadcast_code": 503}'
+run_demo v "" DEMO_AUTO=1
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "показан HTTP 503 с подсказкой" 'has v "(HTTP 503)" && has v "выполните POST /api/bootstrap"'
+expect "✗ POST broadcast (2 раза)" '[ "$(grep -c "^✗ POST /api/bus/broadcast выполнен" "$WORK/v.out")" -eq 2 ]'
+expect "✗ pong и touched" 'has v "✗ pong: 0 из 20" && has v "✗ touched: 0 из 20"'
+expect "сценарий дошёл до конца" 'has v "Шаг 8." && has v "Проверок: 11, ошибок: 4"'
+
+echo "(г) старые события в буфере не засчитываются"
+state "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d.update(pod_events=False, replies=False); print(json.dumps(d))' "$OLD_EVENTS")"
+run_demo g "" DEMO_AUTO=1
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "✗ stopping и started" 'has g "✗ событие stopping" && has g "✗ событие started"'
+expect "✗ pong 0 и touched 0" 'has g "✗ pong: 0 из 20" && has g "✗ touched: 0 из 20"'
+expect "старые события не показаны" 'has g "(новых событий: показано 0 из 0; время UTC)" && ! has g "pod=old"'
+expect "итог Проверок: 11, ошибок: 4" 'has g "Проверок: 11, ошибок: 4"'
+
+echo "(д) launcher перезапущен (events_seq < запомненного)"
+state "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d.update(restart_on_broadcast=True); print(json.dumps(d))' "$OLD_EVENTS")"
+run_demo d "" DEMO_AUTO=1
+expect "exit 0" '[ $RC -eq 0 ]'
+expect "замечен перезапуск launcher'а" 'has d "launcher перезапущен (events_seq"'
+expect "pong/touched засчитаны" 'has d "✓ pong: 20 из 20" && has d "✓ touched: 20 из 20"'
+
+echo "teardown: логи launcher'а"
+state '{}'
+mkdir -p "$WORK/logs"
+env PATH="$BIN:$PATH" LOG_DIR="$WORK/logs" LAUNCHER_HOST=stub bash "$ROOT/scripts/teardown.sh" >"$WORK/t1.out" 2>&1
+RC=$?
+expect "exit 0" '[ $RC -eq 0 ]'
+LOGF=$(find "$WORK/logs" -name "rt-launcher-*.log" | head -n 1)
+expect "файл rt-launcher-<UTC>.log создан" '[[ "$(basename "$LOGF")" =~ ^rt-launcher-[0-9]{8}T[0-9]{6}Z\.log$ ]]'
+expect "в файле логи с временем" 'grep -q "^2026-12-19T16:00:01.000000000Z launcher: bootstrap done" "$LOGF"'
+expect "путь показан в выводе" 'has t1 "Сохранение логов launcher'"'"'а в $WORK/logs/rt-launcher-"'
+env PATH="$BIN:$PATH" LOG_DIR="$WORK/logs" STUB_LOGS_FAIL=1 LAUNCHER_HOST=stub \
+    bash "$ROOT/scripts/teardown.sh" >"$WORK/t2.out" 2>&1
+RC=$?
+expect "kubectl logs упал: exit 0" '[ $RC -eq 0 ]'
+expect "kubectl logs упал: предупреждение" 'has t2 "ПРЕДУПРЕЖДЕНИЕ: не удалось сохранить логи launcher'"'"'а"'
+expect "kubectl logs упал: teardown продолжен" 'has t2 "POST /api/teardown" && has t2 "Готово"'
+
+echo
+echo "Итого: пройдено $PASS, не пройдено $FAIL"
+[ "$FAIL" -eq 0 ]

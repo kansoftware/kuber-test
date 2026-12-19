@@ -8,6 +8,9 @@
 # (у PV persistentVolumeReclaimPolicy: Retain).
 #
 # Порядок:
+#   0. логи launcher'а (kubectl logs deploy/rt-launcher --all-containers --timestamps)
+#      сохраняются в ${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log; не удалось —
+#      только предупреждение.
 #   1. POST /api/teardown (с заголовком X-RT-Demo: 1) — launcher останавливает
 #      идущий bootstrap (ждёт до 60 с) и удаляет worker'ы, redis-bus, Job (всё с
 #      part-of=rt-demo, кроме себя). Ответ 409 «bootstrap ещё выполняется» —
@@ -17,7 +20,8 @@
 #   3. ожидание исчезновения pod'ов и namespace.
 #
 # Переменные: LAUNCHER_HOST (по умолчанию 192.168.122.60), WAIT_TIMEOUT (с, по умолчанию 180),
-#   TEARDOWN_RETRIES (попыток POST /api/teardown при 409, по умолчанию 3).
+#   TEARDOWN_RETRIES (попыток POST /api/teardown при 409, по умолчанию 3),
+#   LOG_DIR (каталог для логов launcher'а, по умолчанию /tmp).
 set -euo pipefail
 
 NS=rt-system
@@ -33,7 +37,7 @@ DELETE_PV=0
 for arg in "$@"; do
     case "$arg" in
         --all) DELETE_PV=1 ;;
-        -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
         *) echo "ОШИБКА: неизвестный аргумент: $arg (допустимо: --all)" >&2; exit 2 ;;
     esac
 done
@@ -43,6 +47,17 @@ say() { printf '\n==> %s\n' "$*"; }
 command -v kubectl >/dev/null 2>&1 || { echo "ОШИБКА: kubectl не найден в PATH" >&2; exit 1; }
 
 if kubectl get namespace "$NS" >/dev/null 2>&1; then
+    # Логи launcher'а пропадут вместе с namespace — сохраняем их для диагностики.
+    # Ошибка (нет pod'а, нет прав, не пишется каталог) — только предупреждение.
+    log_file="${LOG_DIR:-/tmp}/rt-launcher-$(date -u '+%Y%m%dT%H%M%SZ').log"
+    say "Сохранение логов launcher'а в $log_file"
+    if kubectl -n "$NS" logs deploy/rt-launcher --all-containers --timestamps >"$log_file"; then
+        echo "  сохранено строк: $(wc -l <"$log_file")"
+    else
+        rm -f "$log_file" 2>/dev/null || true
+        echo "ПРЕДУПРЕЖДЕНИЕ: не удалось сохранить логи launcher'а в $log_file" >&2
+    fi
+
     say "Удаление объектов демо через launcher: POST /api/teardown"
     # Launcher сначала ждёт остановки bootstrap (до 60 с), поэтому таймаут 90 с.
     # 409 — bootstrap не успел остановиться: повторяем. Заголовок X-RT-Demo: 1
