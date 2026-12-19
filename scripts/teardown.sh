@@ -55,7 +55,7 @@ if kubectl get namespace "$NS" >/dev/null 2>&1; then
     say "Ожидание удаления pod'ов (до ${WAIT_TIMEOUT} с)"
     deadline=$((SECONDS + WAIT_TIMEOUT))
     while :; do
-        left=$(kubectl -n "$NS" get pods --no-headers 2>/dev/null | wc -l)
+        left=$( { kubectl -n "$NS" get pods --no-headers 2>/dev/null || true; } | wc -l)
         [ "$left" -eq 0 ] && break
         if [ "$SECONDS" -ge "$deadline" ]; then
             echo "ПРЕДУПРЕЖДЕНИЕ: за ${WAIT_TIMEOUT} с осталось pod'ов: $left" >&2

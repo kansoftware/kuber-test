@@ -49,13 +49,21 @@ echo "Напоминание: образ rt-demo:1.0 должен быть им�
 echo "а NFS настроен (sudo scripts/setup-nfs.sh). Проверить containerd без root нельзя:"
 echo "если pod'ы окажутся в ErrImageNeverPull или зависнут в ContainerCreating — см. README."
 
+ns_phase=$(kubectl get namespace "$NS" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+if [ "$ns_phase" = "Terminating" ]; then
+    die "namespace $NS ещё удаляется (Terminating) после teardown. Дождитесь окончания:
+  kubectl wait --for=delete namespace/$NS --timeout=300s
+и запустите scripts/deploy.sh снова"
+fi
+
 # --- применение манифестов ----------------------------------------------------
 # После teardown.sh без --all PV остаётся в состоянии Released с claimRef на
-# удалённый PVC (Retain) и к новому PVC не привяжется. Снимаем claimRef.
+# удалённый PVC (Retain) и к новому PVC не привяжется. Снимаем claimRef
+# (merge-patch с null идемпотентен).
 pv_phase=$(kubectl get pv rt-shared-pv -o jsonpath='{.status.phase}' 2>/dev/null || true)
 if [ "$pv_phase" = "Released" ]; then
     say "PV rt-shared-pv в состоянии Released — снимаю старую привязку (claimRef)"
-    kubectl patch pv rt-shared-pv --type=json -p='[{"op":"remove","path":"/spec/claimRef"}]'
+    kubectl patch pv rt-shared-pv --type=merge -p '{"spec":{"claimRef":null}}'
 fi
 
 say "kubectl apply -f k8s/"
@@ -85,14 +93,25 @@ say "Ожидание завершения Job bus-initializer"
 # Launcher при повторном bootstrap удаляет старый Job и создаёт новый, поэтому
 # kubectl wait может прерваться на удалении — повторяем до общего таймаута.
 deadline=$((SECONDS + JOB_TIMEOUT))
+job_diag() {
+    echo "Диагностика:" >&2
+    echo "  kubectl -n $NS describe job bus-initializer" >&2
+    echo "  kubectl -n $NS logs job/bus-initializer" >&2
+    echo "  kubectl -n $NS logs deploy/rt-launcher" >&2
+}
 until kubectl -n "$NS" wait --for=condition=complete job/bus-initializer --timeout=30s >/dev/null 2>&1; do
+    failed=$(kubectl -n "$NS" get job bus-initializer \
+        -o jsonpath='{.status.conditions[?(@.type=="Failed")].status}' 2>/dev/null || true)
+    if [ "$failed" = "True" ]; then
+        job_diag
+        die "Job bus-initializer завершился с ошибкой (Failed)"
+    fi
     if [ "$SECONDS" -ge "$deadline" ]; then
-        echo "Диагностика:" >&2
-        echo "  kubectl -n $NS describe job bus-initializer" >&2
-        echo "  kubectl -n $NS logs job/bus-initializer" >&2
+        job_diag
         die "Job bus-initializer не завершился за ${JOB_TIMEOUT} с"
     fi
     echo "  ...Job ещё выполняется"
+    sleep 2
 done
 echo "Job bus-initializer: Complete"
 
@@ -100,7 +119,8 @@ echo "Job bus-initializer: Complete"
 say "Ожидание создания $TOTAL_WORKERS Deployment'ов worker'ов"
 deadline=$((SECONDS + WORKERS_TIMEOUT))
 while :; do
-    count=$(kubectl -n "$NS" get deploy -l 'rt-demo/role=worker' --no-headers 2>/dev/null | wc -l)
+    # Временная ошибка kubectl не должна обрывать скрипт (set -e + pipefail).
+    count=$( { kubectl -n "$NS" get deploy -l 'rt-demo/role=worker' --no-headers 2>/dev/null || true; } | wc -l)
     echo "  worker Deployment'ов: $count / $TOTAL_WORKERS"
     [ "$count" -ge "$TOTAL_WORKERS" ] && break
     if [ "$SECONDS" -ge "$deadline" ]; then
@@ -115,5 +135,11 @@ kubectl -n "$NS" get pods -o wide
 
 say "Готово"
 echo "Дашборд: http://${LAUNCHER_HOST}:10080/"
+echo "  Внимание: Chrome/Edge/Firefox блокируют порт 10080 (ERR_UNSAFE_PORT). curl работает напрямую."
+echo "  Обход для браузера (любой из вариантов):"
+echo "    kubectl -n $NS port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080"
+echo "      и открыть http://<адрес этой машины>:8080/"
+echo "    Chrome/Chromium: запуск с --explicitly-allowed-ports=10080"
+echo "    Firefox: about:config → network.security.ports.banned.override = 10080"
 echo "Pod'ы worker'ов могут ещё несколько секунд переходить в Running — дашборд обновляется сам."
 echo "Сценарий демонстрации: scripts/demo.sh"

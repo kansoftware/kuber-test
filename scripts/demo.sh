@@ -43,8 +43,15 @@ post() {  # post <путь> [json]
     curl -fsS --max-time 60 -X POST -H 'Content-Type: application/json' -d "${2:-{\}}" "$API$1"
     echo
 }
+# live_pods <селектор> — "имя узел фаза" для pod'ов, которые не удаляются
+# (Terminating pod тоже имеет phase Running, поэтому фильтруем по deletionTimestamp).
+live_pods() {
+    { $K get pods -l "$1" -o jsonpath='{range .items[*]}{.metadata.name}|{.spec.nodeName}|{.status.phase}|{.metadata.deletionTimestamp}{"\n"}{end}' \
+        2>/dev/null || true; } | awk -F'|' '$1 != "" && $4 == "" {print $1, $2, $3}'
+}
 worker_deploy_count() {
-    $K get deploy -l rt-demo/role=worker --no-headers 2>/dev/null | wc -l
+    # || true: временная ошибка kubectl не должна обрывать сценарий (set -e + pipefail)
+    { $K get deploy -l rt-demo/role=worker --no-headers 2>/dev/null || true; } | wc -l
 }
 
 # Краткая сводка /api/status.
@@ -94,6 +101,10 @@ curl -fsS --max-time 5 "$API/healthz" >/dev/null \
     || { echo "ОШИБКА: launcher недоступен по $API — сначала scripts/deploy.sh" >&2; exit 1; }
 
 echo "${B}Демонстрация rt-demo${N}. Дашборд: $API/ (откройте в браузере параллельно)"
+note "Chrome/Edge/Firefox блокируют порт 10080 (ERR_UNSAFE_PORT); curl и этот сценарий работают напрямую."
+note "Для браузера: kubectl -n $NS port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080"
+note "  и открыть http://<адрес этой машины>:8080/; или Chrome --explicitly-allowed-ports=10080;"
+note "  или Firefox about:config: network.security.ports.banned.override = 10080 (подробнее в README)"
 pause
 
 # --- 1. статус ----------------------------------------------------------------------
@@ -115,7 +126,7 @@ pause
 
 # --- 3. удаление pod'а -----------------------------------------------------------------
 step "Самовосстановление: удаляем pod worker'а rt-worker-001"
-OLD_POD=$($K get pods -l app=rt-worker-001 -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+OLD_POD=$(live_pods app=rt-worker-001 | awk '$3 == "Running" {print $1; exit}')
 if [ -z "$OLD_POD" ]; then
     note "pod rt-worker-001 не найден — шаг пропущен"
 else
@@ -124,10 +135,8 @@ else
     note "Deployment создаёт новый pod; ждём, пока он станет Running (до 60 с)"
     deadline=$((SECONDS + 60))
     while :; do
-        $K get pods -l app=rt-worker-001 -o wide --no-headers 2>/dev/null | sed 's/^/  /'
-        new_running=$($K get pods -l app=rt-worker-001 \
-            -o jsonpath='{range .items[*]}{.metadata.name} {.status.phase}{"\n"}{end}' 2>/dev/null \
-            | awk -v old="$OLD_POD" '$1 != old && $2 == "Running" {print $1}')
+        { $K get pods -l app=rt-worker-001 -o wide --no-headers 2>/dev/null || true; } | sed 's/^/  /'
+        new_running=$(live_pods app=rt-worker-001 | awk -v old="$OLD_POD" '$1 != old && $3 == "Running" {print $1; exit}')
         [ -n "$new_running" ] && break
         [ "$SECONDS" -ge "$deadline" ] && { note "новый pod ещё не Running"; break; }
         echo "  ---"
@@ -193,8 +202,7 @@ while read -r pod node phase; do
     elif [ "$node" != "$NODE_A" ]; then
         POD_B=$pod; NODE_B=$node; break
     fi
-done < <($K get pods -l rt-demo/role=worker \
-    -o jsonpath='{range .items[*]}{.metadata.name} {.spec.nodeName} {.status.phase}{"\n"}{end}')
+done < <(live_pods rt-demo/role=worker)
 if [ -z "$POD_A" ] || [ -z "$POD_B" ]; then
     note "не нашлось Running worker'ов на двух разных узлах — шаг пропущен"
 else

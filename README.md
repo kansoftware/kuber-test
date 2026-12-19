@@ -141,6 +141,19 @@ worker'ов. В конце выводит `kubectl -n rt-system get pods -o wide
 каждые 3 с и показывает pod'ы (имя, узел, фаза, рестарты), живые worker'ы по heartbeat,
 последние 50 событий шины и файлы в `/shared`.
 
+> **Внимание:** порт 10080 входит в список «небезопасных» портов браузеров. Chrome, Edge и
+> Firefox откажутся открывать `http://…:10080/` с ошибкой `ERR_UNSAFE_PORT` («This address is
+> restricted»). `curl`, API и `scripts/demo.sh` при этом работают напрямую. Обходные пути для браузера:
+>
+> - проброс порта (рекомендуется), затем открыть `http://<адрес машины с kubectl>:8080/`
+>   (или `http://localhost:8080/` на ней самой):
+>   ```bash
+>   kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080
+>   ```
+> - Chrome/Chromium/Edge: запуск с флагом `--explicitly-allowed-ports=10080`;
+> - Firefox: `about:config` → создать строковый параметр
+>   `network.security.ports.banned.override` со значением `10080`.
+
 ### 6. Демонстрация
 
 ```bash
@@ -233,13 +246,15 @@ Launcher передаёт их worker'ам и Job'у. После изменен�
 - [ ] `POST /api/workers {"count":10}` → 10 Deployment'ов; затем `{"count":30}` → снова 30.
 - [ ] `kubectl -n rt-system delete pod -l app=rt-launcher`: launcher поднимается и не дублирует ресурсы.
 - [ ] `scripts/teardown.sh`: в `rt-system` ничего не остаётся. PV удаляется отдельно
-      (`scripts/teardown.sh --all` или `kubectl delete -f k8s/10-shared-storage.yaml`), данные
+      (`scripts/teardown.sh --all` или `kubectl delete -f k8s/10-shared-storage.yaml --ignore-not-found`), данные
       в `/srv/rt-shared` сохраняются.
 
 ## Диагностика проблем
 
 | Симптом | Причина и решение |
 |---------|-------------------|
+| Браузер не открывает `http://…:10080/`: `ERR_UNSAFE_PORT`, «This address is restricted» | порт 10080 заблокирован в браузерах. Используйте `kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080` и `http://<хост>:8080/`, либо Chrome `--explicitly-allowed-ports=10080`, либо Firefox `about:config` → `network.security.ports.banned.override` = `10080`. `curl` работает без обхода |
+| `deploy.sh`: «namespace rt-system ещё удаляется (Terminating)» | предыдущий teardown не завершился. `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
 | Pod'ы висят в `ContainerCreating`, в `kubectl -n rt-system describe pod <pod>` ошибка `mount failed` / `bad option` / `wrong fs type` | на узле нет `nfs-common` или NFS-сервер не работает. Запустите `sudo scripts/setup-nfs.sh` и проверьте `showmount -e 192.168.122.60` с узла |
 | `ErrImageNeverPull` | образа `rt-demo:1.0` нет в containerd на узле. Выполните `sudo scripts/load-image.sh`; проверка на узле: `sudo ctr -n k8s.io images ls \| grep rt-demo` |
 | PVC `rt-shared` в `Pending` | PV не создан или остался в `Released` после teardown. `kubectl get pv rt-shared-pv`; `deploy.sh` снимает `claimRef` автоматически |
