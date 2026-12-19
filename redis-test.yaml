@@ -1,0 +1,36 @@
+# redis-test.yaml (создать на node-1)
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis-bus
+  namespace: rt-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: redis-bus
+  template:
+    metadata:
+      labels:
+        app: redis-bus
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: astra-worker1
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        ports:
+        - containerPort: 6379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-bus
+  namespace: rt-system
+spec:
+  selector:
+    app: redis-bus
+  ports:
+  - port: 6379
+    targetPort: 6379
+
