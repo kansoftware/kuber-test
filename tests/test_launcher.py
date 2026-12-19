@@ -160,6 +160,18 @@ class PlanScaleTest(unittest.TestCase):
             with self.assertRaises(launcher.BadRequestError, msg=repr(bad)):
                 launcher.validate_count(bad)
 
+    def test_validate_count_strings(self) -> None:
+        """Строки: только ASCII-цифры, прочее -> BadRequestError (не 500).
+
+        '²' и '٣' — isdigit() истинно, но int() их не принимает
+        (ValueError) или принимает не-ASCII цифры; оба случая -> 400.
+        """
+        self.assertEqual(launcher.validate_count(" 5 "), 5)
+        for bad in ("²", "٣", "-1", "1e3", "", " ", "+5", "5.0", "1_0"):
+            with self.subTest(value=bad):
+                with self.assertRaises(launcher.BadRequestError):
+                    launcher.validate_count(bad)
+
 
 class EnsureTest(unittest.TestCase):
     """Создание или обновление объекта: Launcher.ensure()."""

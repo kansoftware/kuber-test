@@ -144,13 +144,22 @@ def batches(items: Iterable[_T], size: int) -> list[list[_T]]:
 def validate_count(value: Any, maximum: int = MAX_WORKERS) -> int:
     """Проверяет число worker'ов из запроса и возвращает его как int.
 
-    Допускаются int и строка из цифр; bool, прочие типы и значения вне
-    0..maximum дают BadRequestError.
+    Допускаются int и строка из ASCII-цифр (пробелы по краям
+    отбрасываются); bool, прочие типы и значения вне 0..maximum дают
+    BadRequestError — и никогда другое исключение (иначе HTTP 500).
     """
     if isinstance(value, bool):
         raise BadRequestError("count должен быть целым числом")
-    if isinstance(value, str) and value.strip().isdigit():
-        value = int(value.strip())
+    if isinstance(value, str):
+        text = value.strip()
+        # str.isdigit() истинно и для '²', '٣' и т. п.: int() на них
+        # падает или принимает не-ASCII цифры, поэтому требуем ASCII.
+        if not (text.isascii() and text.isdigit()):
+            raise BadRequestError("count должен быть целым числом")
+        try:
+            value = int(text)
+        except ValueError:
+            raise BadRequestError("count должен быть целым числом") from None
     if not isinstance(value, int):
         raise BadRequestError("count должен быть целым числом")
     if not 0 <= value <= maximum:
