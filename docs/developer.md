@@ -297,7 +297,14 @@ Any]`), которые строят манифесты объектов, соз�
     `workers/<name>.touch` и `PUBLISH touched`.
   - `listen_commands(stop)` — цикл `SUBSCRIBE rt:commands` с
     `get_message(timeout=1.0)`; при ошибке повтор через `retry_sec` (2 с).
-  - `bus_ok()`, `shared_files()` (число записей в `workers/`), `tcp_response()`.
+  - `bus_ok()` (`PING`), `shared_files()` (число записей в `workers/`).
+  - `refresh_status()` — обновляет кэш TCP-ответа (`bus_ok()` и
+    `shared_files()` под `_status_lock`); вызывается из `start()` и в конце
+    каждого `heartbeat()` (раз в 5 с, основной цикл).
+  - `tcp_response()` — строка ответа **только из кэша**: обработчик TCP не
+    обращается ни к Redis, ни к NFS, поэтому зависшая шина или общая папка не
+    задерживают ответ и не занимают слоты сервера. Значения отстают не больше
+    чем на период heartbeat; до первого обновления — `bus=down shared_files=0`.
 - `make_tcp_server(worker, port, host="", drain_timeout=2.0,
   max_handlers=16)` — `ThreadingTCPServer` (`_Server`, `allow_reuse_address`,
   `daemon_threads`). Обработчик сразу отправляет строку `RT-SYSTEM-OK: Hello
@@ -331,9 +338,9 @@ Any]`), которые строят манифесты объектов, соз�
 
 | Группа | Состав |
 |--------|--------|
-| Исключения | `K8sApiError(status, reason)`, `BadRequestError(ValueError)`, `ForbiddenError`, `NotFoundError(LookupError)`, `ConflictError(RuntimeError)`, `CancelledError(RuntimeError)`; `ERROR_STATUS`, `http_status()`, `error_message()` |
+| Исключения | `K8sApiError(status, reason)`, `BadRequestError(ValueError)`, `ForbiddenError(Exception)`, `NotFoundError(LookupError)`, `ConflictError(RuntimeError)`, `CancelledError(RuntimeError)`; `ERROR_STATUS`, `http_status()`, `error_message()` |
 | CSRF | `CSRF_HEADER = "X-RT-Demo"`, `CSRF_VALUE = "1"`, `SAFE_METHODS = {GET, HEAD, OPTIONS}`; `csrf_error(method, header)` — чистая функция: текст ошибки 403 или `None` ([раздел 7](#7-http-api-launcherа)) |
-| Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=MAX_WORKERS)` (int или строка ASCII-цифр, пробелы по краям допускаются, не bool, 0..200; любая ошибка — только `BadRequestError`, например для `'²'`, `'٣'`, `'-1'`, `'1e3'`), `carry_over(body, current)` (копия body с `resourceVersion` текущего объекта, у Service ещё `clusterIP`, `clusterIPs`, `ipFamilies` — `SERVICE_KEEP_FIELDS`), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
+| Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=MAX_WORKERS)` (int или строка ASCII-цифр, пробелы по краям допускаются, не bool, 0..200; любая ошибка — только `BadRequestError`, например для `'²'`, `'٣'`, `'-1'`, `'1e3'`), `carry_over(body, current)` (копия body с `resourceVersion` текущего объекта, у Service ещё `clusterIP`, `clusterIPs`, `ipFamilies`, `ipFamilyPolicy` — `SERVICE_KEEP_FIELDS`), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
 | Kubernetes | `K8sClient` (Protocol: `create`, `replace`, `get`, `delete`, `list`; `replace` — один PUT, без внутреннего GET); `K8sOps` — реализация поверх `kubernetes.client` для kind `Deployment`, `Service`, `Job`, `Pod` (таблица `_KINDS` → методы `<verb>_namespaced_<kind>`); `make_k8s(cfg)` — in-cluster config |
 | Общая папка | `SharedCache(base, lister=list_shared, clock=time.monotonic, interval=3.0, stale_after=10.0)`: `start(stop)` запускает один daemon-поток `shared-cache`, который раз в `SHARED_REFRESH_SEC = 3` с вызывает `refresh()`; `snapshot()` только читает кэш и никогда не обращается к ФС ([раздел 8.1](#81-launcher)) |
 | События | `EventBuffer` — потокобезопасная `deque(maxlen=50)`, `recent()` возвращает события, новые первыми; не-JSON сохраняется как `{"type":"raw","data":…}`. `run_subscriber(redis_factory, events, stop)` — `SUBSCRIBE rt:events` с экспоненциальной паузой 1→30 с при ошибках |
@@ -346,7 +353,7 @@ Any]`), которые строят манифесты объектов, соз�
 - `redis()` — один кэшированный клиент (создаётся под `_redis_lock`).
 - `ensure(body)`: `create`; при `409` для всех kind — read-modify-replace:
   `get` текущего объекта, `carry_over` (перенос `resourceVersion`, у Service ещё
-  `clusterIP`, `clusterIPs`, `ipFamilies`), `replace`. Объект приводится точно
+  `clusterIP`, `clusterIPs`, `ipFamilies`, `ipFamilyPolicy`), `replace`. Объект приводится точно
   к манифесту (у Service исчезают порты, которых нет в манифесте). Если объект
   пропал между `409` и `get`, выполняется повторный `create`. Возвращает
   `"created"` или `"replaced"`.
@@ -610,7 +617,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `CancelledError` | 409 |
 | `K8sApiError` | 502, текст `Kubernetes API: <status> <reason>` |
 | ошибки маршрутизации werkzeug (`HTTPException`) | их код: `404` (нет маршрута), `405` (метод не разрешён, заголовок `Allow` сохраняется); тело `{"error": "<код> <имя>: <описание>"}` |
-| любые другие исключения | `500 {"error": "внутренняя ошибка: …"}`, трассировка пишется в лог launcher'а |
+| любые другие исключения | `500 {"error": "внутренняя ошибка сервера, подробности в логе"}` (`INTERNAL_ERROR_MESSAGE`; текст исключения клиенту не отдаётся), исключение с трассировкой пишется в лог launcher'а |
 
 Обработчики регистрируются для каждого класса из `ERROR_STATUS`, для
 `HTTPException` и для `Exception`, поэтому **все** ошибки API — JSON (раньше
@@ -950,8 +957,8 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
   клиента.
 - **Replace Service.** При `409` Service заменяется целиком (PUT), а не
   patch'ем: иначе strategic-merge сохранял бы порты, которых уже нет в
-  манифесте. Неизменяемые поля (`clusterIP`, `clusterIPs`, `ipFamilies`) и
-  `resourceVersion` переносятся из текущего объекта (`carry_over`); поля,
+  манифесте. Поля, назначенные сервером (`clusterIP`, `clusterIPs`,
+  `ipFamilies`, `ipFamilyPolicy`), и `resourceVersion` переносятся из текущего объекта (`carry_over`); поля,
   которые сервер заполняет по умолчанию (например, `sessionAffinity`), он
   заполнит снова.
 - **Нет авторизации и TLS в API.** Любой, кто видит NodePort 10080 (или

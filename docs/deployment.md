@@ -220,9 +220,12 @@ sudo scripts/setup-nfs.sh
 Пример: `sudo NODES="astra-worker1" SSH_USER=kan scripts/setup-nfs.sh`.
 Повторный запуск безопасен.
 
-`EXPORT_DIR` меняет только экспорт. PV в `k8s/10-shared-storage.yaml` по-прежнему
-указывает на `192.168.122.60:/srv/rt-shared`, поэтому при смене каталога PV нужно
-исправить вручную.
+`EXPORT_DIR` меняет только экспорт. Чтобы PV указывал на тот же каталог,
+передайте его в `deploy.sh`: `NFS_PATH=<EXPORT_DIR> scripts/deploy.sh` (если
+NFS-сервер не `192.168.122.60`, добавьте и `NFS_SERVER=<IP>`). Файл
+`k8s/10-shared-storage.yaml` не редактируйте: `deploy.sh` подставляет
+`NFS_SERVER`/`NFS_PATH` при применении, а сам файл не меняет (см.
+[4.1](#41-scriptsdeploysh)).
 
 ### 3.3. Загрузка образа на узлы: `sudo scripts/load-image.sh`
 
@@ -357,8 +360,8 @@ ServiceAccount `rt-launcher`) при старте процесса (bootstrap):
 Существующие объекты не дублируются: если объект уже есть (`409 Conflict`),
 launcher читает текущий объект и заменяет его (replace) новым манифестом
 (read-modify-replace). Из текущего объекта переносятся только
-`metadata.resourceVersion`, а у Service ещё `spec.clusterIP`, `clusterIPs` и
-`ipFamilies`; всё остальное, в том числе список портов Service, становится
+`metadata.resourceVersion`, а у Service ещё `spec.clusterIP`, `clusterIPs`,
+`ipFamilies` и `ipFamilyPolicy`; всё остальное, в том числе список портов Service, становится
 точно таким, как в манифесте. Bootstrap создаёт недостающих worker'ов 1..`TOTAL_WORKERS` и **не
 удаляет** лишних. Ход bootstrap виден в `GET /api/status` → `bootstrap.phase`:
 `starting` → `redis` → `bus-init` → `workers` → `done` (или `error` /
