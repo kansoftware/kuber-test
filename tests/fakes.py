@@ -9,6 +9,7 @@ publish (сообщения записываются в .published) и прос�
 import collections
 import fnmatch
 import threading
+import time
 
 
 class FakeConnectionError(Exception):
@@ -42,6 +43,8 @@ class FakePubSub:
         self._redis._check()
         if self._queue:
             return self._queue.popleft()
+        if timeout:
+            time.sleep(min(timeout, 0.01))  # как настоящий клиент: не крутимся вхолостую
         return None
 
     def _deliver(self, channel, message):
