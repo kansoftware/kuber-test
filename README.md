@@ -147,18 +147,54 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 > `--explicitly-allowed-ports=10080`, Firefox `about:config` →
 > `network.security.ports.banned.override` = `10080`.
 
-Шаги `demo.sh`:
+Перед шагами `demo.sh` проверяет готовность (preflight): фаза bootstrap `done`, Deployment
+`redis-bus` Ready, шина `ok`, Deployment'ов worker'ов столько же, сколько `total_workers`, и
+не меньше `total_workers` живых по heartbeat. Если это не так (например, после teardown,
+фаза `torn-down`), скрипт показывает состояние и предлагает выполнить `POST /api/bootstrap`
+(при `DEMO_AUTO=1` выполняет без вопроса). Затем ждёт готовности до `READY_TIMEOUT` с.
+При отказе или таймауте скрипт завершается с кодом 1.
+
+Шаги `demo.sh` (время событий выводится в UTC):
 
 1. статус: `kubectl get pods -o wide`, сводка `/api/status`, `SCARD rt:workers`;
 2. `echo | nc 192.168.122.95 10001` (а также 10002 и 10003), ответ `RT-SYSTEM-OK …`;
 3. удаление pod'а `rt-worker-001` через API; Deployment пересоздаёт его, на шине видны `stopping` и `started`;
-4. масштабирование до 10, затем до 20 worker'ов;
-5. broadcast `ping` (ответы `pong`) и `touch` (файлы `/shared/workers/*.touch`);
-6. `ls /shared/workers` из двух pod'ов на разных узлах: содержимое одинаковое;
-7. teardown (с подтверждением).
+4. масштабирование от фактического числа (30) до 10 worker'ов;
+5. масштабирование до 20 worker'ов;
+6. broadcast `ping`: каждый живой worker отвечает `pong`;
+7. broadcast `touch`: каждый живой worker отвечает `touched` (файлы `/shared/workers/*.touch`);
+8. `ls /shared/workers` из двух pod'ов на разных узлах: содержимое одинаковое;
+9. teardown через `scripts/teardown.sh` (с подтверждением).
 
-Переменные `demo.sh`: `LAUNCHER_HOST` (по умолчанию 192.168.122.60), `NODE_IP` — узел для `nc`
-(по умолчанию 192.168.122.95), `DEMO_AUTO=1` — без пауз и без подтверждения teardown.
+Ожидаемые результаты проверяются, по каждой проверке печатается `✓` или `✗`:
+
+- шаг 3 — события `stopping` и `started` от `rt-worker-001`;
+- шаги 4–5 — число Deployment'ов worker'ов равно цели;
+- шаг 6 — число `pong` равно числу живых worker'ов; шаг 7 — то же для `touched`;
+- каждый `POST` к API — успешный HTTP-ответ (например, `503` у broadcast — это `✗`).
+
+Учитываются только новые события. Перед командой скрипт запоминает `events_seq` из
+`/api/status` и затем считает события с `seq` больше запомненного. Поэтому старые события
+из буфера launcher'а не засчитываются. При `✗` сценарий продолжается. В конце выводится
+строка `Проверок: N, ошибок: M` со списком ошибок. Если были `✗`, код выхода 1.
+
+Переменные `demo.sh`:
+
+| Переменная | По умолчанию | Назначение |
+|------------|--------------|------------|
+| `LAUNCHER_HOST` | `192.168.122.60` | узел с NodePort 10080 launcher'а |
+| `NODE_IP` | `192.168.122.95` | узел для `nc` на NodePort 10001..10003 |
+| `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
+| `DEMO_TEARDOWN` | `1` | `0` — не удалять демо на шаге 9 |
+| `READY_TIMEOUT` | `300` | ожидание готовности после bootstrap в preflight, с |
+| `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, с |
+| `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, с |
+| `LOG_DIR` | `/tmp` | каталог для логов launcher'а, которые сохраняет `teardown.sh` |
+
+Перед удалением `teardown.sh` сохраняет логи launcher'а в
+`${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log`, а если контейнер перезапускался, то и в
+`…-previous.log`. Так логи не пропадают вместе с namespace. Если сохранить не удалось,
+выводится только предупреждение.
 
 Адреса кластера в скриптах можно переопределить переменными окружения:
 
@@ -186,13 +222,13 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 |--------------|------|----------|
 | `GET /` | — | HTML-дашборд |
 | `GET /healthz` | — | `ok` (liveness/readiness) |
-| `GET /api/status` | — | JSON: bootstrap, pod'ы, Deployment'ы worker'ов, живые worker'ы, события шины, файлы `/shared` |
+| `GET /api/status` | — | JSON: bootstrap, pod'ы, Deployment'ы worker'ов, живые worker'ы, события шины (у каждого — номер приёма `seq`), `events_seq` (номер последнего события), файлы `/shared` |
 | `POST /api/bootstrap` | — | повторный bootstrap (redis → Job → worker'ы); 409, если уже выполняется |
-| `POST /api/workers` | `{"count": N}` | масштабирование (0..200): создать недостающие или удалить лишние worker'ы с конца |
+| `POST /api/workers` | `{"count": N}` | масштабирование (0..200): создать недостающие или удалить лишние worker'ы с конца; 409, если шины (Deployment `redis-bus`) нет — сначала `POST /api/bootstrap` |
 | `DELETE /api/workers/<name>` | — | удалить Deployment и Service worker'а |
 | `POST /api/pods/<pod>/delete` | — | удалить pod (Deployment пересоздаст его) |
-| `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | команда всем worker'ам через `rt:commands` |
-| `POST /api/teardown` | — | остановить идущий bootstrap и удалить всё с `part-of=rt-demo`, кроме самого launcher'а; 409, если bootstrap не остановился за 60 с |
+| `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | команда всем worker'ам через `rt:commands`; 503 с подсказкой про `POST /api/bootstrap`, если шина недоступна |
+| `POST /api/teardown` | — | остановить идущий bootstrap и удалить всё с `part-of=rt-demo`, кроме самого launcher'а; после этого фаза bootstrap — `torn-down`; 409, если bootstrap не остановился за 60 с |
 
 Примеры:
 
@@ -245,6 +281,10 @@ Launcher передаёт нужные из них worker'ам и Job'у. Пос
 | `deploy.sh`: namespace `Terminating` | `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
 | `Insufficient memory` / `OOMKilled` | уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml`, выполните `kubectl apply`, затем `POST /api/workers {"count":15}` |
 | Launcher в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`; проверьте RBAC и env |
+| Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` → 409, broadcast → 503 «шина не развёрнута» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/bootstrap`. `demo.sh` предлагает это сам |
+| `demo.sh` завершился с кодом 1 | в конце вывода есть строка `Проверок: N, ошибок: M` и список `✗`; разберите шаги, отмеченные `✗` |
+| Нужны логи launcher'а после teardown | `teardown.sh` сохраняет их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` |
+| В `events.log` NUL-байты или пропавшие строки | так было до блокировки записей (`fcntl.lockf`). Старый файл можно очистить: `sudo truncate -s0 /srv/rt-shared/events.log` (bus-initializer его только дописывает) |
 
 ## Разработка
 

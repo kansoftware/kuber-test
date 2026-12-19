@@ -31,7 +31,7 @@ rt-demo в кластере Kubernetes на Astra Linux 1.8. Здесь опис
 | `astra-worker2` | 192.168.122.238 | worker | sudo, SSH-доступ с `astra-58550` |
 
 Манифесты не задают nodeSelector/affinity: pod'ы размещает планировщик
-Kubernetes. Для демонстрации общей папки (`demo.sh`, шаг 6) нужны Running
+Kubernetes. Для демонстрации общей папки (`demo.sh`, шаг 8) нужны Running
 worker'ы минимум на двух разных узлах.
 
 | Компонент | Версия |
@@ -375,7 +375,7 @@ launcher читает текущий объект и заменяет его (re
 до 3 попыток. Bootstrap создаёт недостающих worker'ов 1..`TOTAL_WORKERS` и **не
 удаляет** лишних. Ход bootstrap виден в `GET /api/status` → `bootstrap.phase`:
 `starting` → `redis` → `bus-init` → `workers` → `done` (или `error` /
-`cancelled`).
+`cancelled`). После `POST /api/teardown` фаза — `torn-down`.
 
 Bootstrap запускается автоматически при каждом старте процесса launcher'а (новый
 pod) и вручную через `POST /api/bootstrap`.
@@ -406,9 +406,72 @@ heartbeat (не больше 5 с) `rt:workers` пуст и `workers_alive` на
 | 10 | Удаление | `scripts/teardown.sh` | `kubectl get ns rt-system` → `NotFound`; PV `rt-shared-pv` остаётся (удаляется `--all`), данные в `/srv/rt-shared` сохраняются |
 
 Пункты 2–8 и 10 по шагам выполняет `scripts/demo.sh` (интерактивно) или
-`DEMO_AUTO=1 scripts/demo.sh` (без пауз). Переменные `demo.sh`: `LAUNCHER_HOST`
-(по умолчанию 192.168.122.60), `NODE_IP` — узел для `nc` (по умолчанию
-192.168.122.95), `DEMO_AUTO`.
+`DEMO_AUTO=1 scripts/demo.sh` (без пауз). Масштабирование в `demo.sh` идёт от
+фактического числа: 30 → 10 → 20.
+
+### 5.1. `scripts/demo.sh`
+
+**Preflight.** До первого шага скрипт проверяет, что демо готово:
+
+- `bootstrap.phase` = `done`;
+- Deployment `redis-bus` Ready, `bus` = `ok`;
+- Deployment'ов worker'ов ровно `total_workers`;
+- живых по heartbeat (`workers_alive`) не меньше `total_workers`.
+
+Если хотя бы одно условие не выполнено (например, после `POST /api/teardown`
+фаза `torn-down` и шины нет), скрипт показывает состояние и спрашивает,
+выполнить ли `POST /api/bootstrap` (при `DEMO_AUTO=1` выполняет без вопроса).
+Если bootstrap уже идёт, скрипт просто ждёт. Готовности ждёт до
+`READY_TIMEOUT` с. При отказе или таймауте `demo.sh` завершается с кодом 1.
+
+**Шаги:**
+
+1. статус: pod'ы, сводка `/api/status`, `SCARD rt:workers`;
+2. `nc` на NodePort 10001..10003;
+3. удаление pod'а `rt-worker-001` и его пересоздание;
+4. масштабирование до 10;
+5. масштабирование до 20;
+6. broadcast `ping`;
+7. broadcast `touch`;
+8. `ls /shared/workers` из pod'ов на двух разных узлах;
+9. teardown через `scripts/teardown.sh`.
+
+**Проверки.** По каждой проверке печатается `✓` или `✗`:
+
+| Шаг | Проверка |
+|-----|----------|
+| 3 | от `rt-worker-001` пришли новые события `stopping` и `started` (ожидание до `EVENT_WAIT` с) |
+| 4–5 | число Deployment'ов worker'ов равно цели |
+| 6 | число worker'ов, ответивших `pong`, равно числу живых (ожидание до `REPLY_WAIT` с) |
+| 7 | то же для `touched` |
+| любой `POST` | успешный HTTP-ответ (например, `503` у broadcast или `409` у `/api/workers` — `✗`) |
+
+Новыми считаются только события с `seq` больше `events_seq`. Это значение
+скрипт берёт из `/api/status` перед командой. `seq` — номер приёма события
+в launcher'е, он не зависит от часов узлов. Поэтому события из буфера,
+оставшиеся от прошлого прогона, не засчитываются. Если `events_seq` стал
+меньше запомненного (launcher перезапущен и считает заново), новыми
+считаются все события буфера.
+
+При `✗` сценарий не прерывается. В конце печатается `Проверок: N, ошибок: M`
+и список проваленных проверок. Код выхода — 1, если были `✗`, иначе 0. Время
+событий и текущее время выводятся в UTC, как и `ls` внутри pod'ов.
+
+Переменные `demo.sh`:
+
+| Переменная | По умолчанию | Назначение |
+|------------|--------------|------------|
+| `LAUNCHER_HOST` | `192.168.122.60` | узел с NodePort 10080 launcher'а |
+| `NODE_IP` | `192.168.122.95` | узел для `nc` на NodePort 10001..10003 |
+| `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
+| `DEMO_TEARDOWN` | `1` | `0` — пропустить teardown на шаге 9 |
+| `READY_TIMEOUT` | `300` | ожидание готовности после bootstrap, с |
+| `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, с |
+| `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, с |
+| `LOG_DIR` | `/tmp` | передаётся в `teardown.sh`: каталог для логов launcher'а |
+
+Без кластера `demo.sh` и `teardown.sh` можно проверить stub-тестом
+`tests/scripts/test_demo_stub.sh` (см. [developer.md, раздел 9](developer.md#9-тестирование)).
 
 ---
 
@@ -545,6 +608,11 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
 
 Шаги `teardown.sh` (если namespace `rt-system` существует):
 
+0. Логи launcher'а (`kubectl logs deploy/rt-launcher --all-containers
+   --timestamps`) сохраняются в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log`.
+   Если контейнер перезапускался, логи предыдущего (`--previous`) сохраняются
+   в `rt-launcher-<время UTC>-previous.log`. Иначе логи пропали бы вместе с
+   namespace. Если сохранить не удалось, выводится только предупреждение.
 1. `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/teardown`
    (таймаут 90 с). Launcher отменяет идущий bootstrap и **ждёт, пока его поток
    остановится** (до 60 с; bootstrap проверяет отмену между шагами и при каждом
@@ -569,12 +637,19 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
 
 Переменные: `LAUNCHER_HOST` (по умолчанию 192.168.122.60), `WAIT_TIMEOUT` (с,
 по умолчанию 180), `TEARDOWN_RETRIES` (попыток `POST /api/teardown` при `409`,
-по умолчанию 3).
+по умолчанию 3), `LOG_DIR` (каталог для логов launcher'а, по умолчанию `/tmp`).
 
 **Данные.** У PV задано `persistentVolumeReclaimPolicy: Retain`, поэтому файлы
 в `/srv/rt-shared` на `astra-58550` (`events.log`, `workers/*.log`,
 `workers/*.touch`, `demo-note.txt`) сохраняются в любом случае. Удаляются они
 только вручную: `sudo rm -rf /srv/rt-shared/*`.
+
+`events.log`, записанный версиями без блокировки записей, может содержать
+NUL-байты и обрывки строк: pod'ы с разных узлов писали в него одновременно, а
+`O_APPEND` на NFS не атомарен. Сейчас каждая строка пишется под `fcntl.lockf`
+(см. [developer.md, 3.2](developer.md#32-commonpy)). Старый файл
+`bus-initializer` не чистит, а только дописывает, поэтому при необходимости
+очистите его вручную: `sudo truncate -s0 /srv/rt-shared/events.log`.
 
 После `teardown.sh` без `--all` PV остаётся в состоянии `Released`. Следующий
 `deploy.sh` сам снимет старую привязку (`claimRef`).
@@ -585,8 +660,10 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
 строка в `/etc/exports` также остаются.
 
 Удаление только объектов демо без удаления launcher'а: кнопка «Teardown» на
-дашборде или `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown`. Повторно
-создать их можно через `POST /api/bootstrap`.
+дашборде или `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown`. После
+этого `bootstrap.phase` = `torn-down`, а `POST /api/workers` отвечает `409`
+«шина не развёрнута, выполните POST /api/bootstrap»: worker'ы без шины не
+создаются. Повторно создать объекты можно через `POST /api/bootstrap`.
 
 ---
 
@@ -625,7 +702,12 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli SUBSCRIBE rt:events   # 
 | `nc` не отвечает | `kubectl -n rt-system get svc`: должны быть `rt-worker-001..003` с NodePort 10001–10003. Проверьте, что pod worker'а Running |
 | Ответ `nc` содержит `bus=down` | Worker не достучался до Redis. Проверьте `kubectl -n rt-system get pods -l app=redis-bus`. Worker переподключается сам |
 | На дашборде «Шина: down: …» | Смотрите `kubectl -n rt-system get pods -l app=redis-bus`. Worker'ы и launcher переподключаются к шине автоматически |
-| `POST /api/bus/broadcast` → 503 | Шина недоступна. Причины те же, что в предыдущей строке |
+| Шина `down`, живых по heartbeat 0, `bootstrap.phase` = `torn-down` (или `kubectl -n rt-system get deploy redis-bus` → `NotFound`) | Шину удалил teardown (`POST /api/teardown`, кнопка «Teardown»). Выполните `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/bootstrap` (кнопка «Bootstrap»). `demo.sh` в preflight предлагает это сам |
+| `POST /api/workers` → `409` «шина не развёрнута, выполните POST /api/bootstrap» | Нет Deployment `redis-bus`: worker'ы без шины не создаются и не удаляются. Выполните `POST /api/bootstrap` |
+| `POST /api/bus/broadcast` → 503 | Шина недоступна. Причины те же, что в двух предыдущих строках; в тексте ошибки есть подсказка про `POST /api/bootstrap` |
+| `demo.sh` завершился с кодом 1 | Были проваленные проверки (`✗`) или preflight не дождался готовности. Список `✗` — в конце вывода после `Проверок: N, ошибок: M` |
+| Логи launcher'а нужны после teardown | `teardown.sh` сохранил их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` (и `…-previous.log`) |
+| В `/srv/rt-shared/events.log` NUL-байты, пропавшие строки | Файл записан версией без блокировки записей. Очистите: `sudo truncate -s0 /srv/rt-shared/events.log` (раздел [8](#8-удаление)) |
 | Изменяющий запрос (`curl -X POST …`) → `403` «изменяющий запрос требует заголовок X-RT-Demo: 1» | Добавьте `-H 'X-RT-Demo: 1'` (раздел [10](#10-безопасность)) |
 | `POST /api/teardown` → `409` «bootstrap ещё выполняется» | Bootstrap не остановился за 60 с (например, завис вызов Kubernetes API). Повторите teardown; `teardown.sh` повторяет сам |
 | На дашборде «Общая папка недоступна: NFS не отвечает…» | Фоновый поток launcher'а не смог прочитать `/shared` больше 10 с (в `/api/status` → `shared.available = false`, причина в `shared.unavailable`); показан последний известный список. Проверьте NFS-сервер (`showmount -e 192.168.122.60`) и `kubectl -n rt-system describe pod -l app=rt-launcher`. Дашборд и API при этом работают |

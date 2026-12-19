@@ -118,7 +118,8 @@ sequenceDiagram
 
 Между шагами и на каждой итерации ожидания вызывается `_check_cancel(cancel)`.
 `teardown()` выставляет `cancel`, и bootstrap завершается с
-`phase=cancelled`.
+`phase=cancelled`. Когда teardown удалит объекты, фаза становится
+`torn-down` (если за это время не запущен новый bootstrap).
 
 ---
 
@@ -135,7 +136,8 @@ sequenceDiagram
 │   ├── worker.py           процесс worker'а
 │   ├── launcher.py         оркестратор: K8sOps, Launcher, Flask API
 │   └── dashboard.py        HTML-дашборд (чистая функция status → html)
-├── tests/                  unittest: fakes.py, _path.py, test_*.py
+├── tests/                  unittest: fakes.py, _path.py, test_*.py;
+│                           scripts/test_demo_stub.sh — stub-прогон demo.sh/teardown.sh
 ├── k8s/                    манифесты, применяемые вручную (00–40)
 ├── scripts/                build-image, setup-nfs, load-image, deploy, demo, teardown
 ├── docs/                   deployment.md, developer.md
@@ -376,7 +378,10 @@ Any]`), которые строят манифесты объектов, соз�
 - `scale(count)` под `_scale_lock`: удаляет лишних worker'ов (Deployment и
   Service) с конца, удаляет «осиротевшие» Service без Deployment с номером
   больше `count`, создаёт недостающих. Возвращает `{"count", "created",
-  "deleted"}`.
+  "deleted"}`. Если Deployment `redis-bus` отсутствует (после teardown или
+  до первого bootstrap), бросает `ConflictError(BUS_MISSING_HINT)` («шина не
+  развёрнута, выполните POST /api/bootstrap», `409`) и ничего не создаёт и не
+  удаляет, в том числе при `count=0`: worker'ы без шины бесполезны.
 - `delete_worker(name)`, `delete_pod(name)` (только pod'ы с `part-of=rt-demo`),
   `broadcast(cmd)`.
 - `teardown()`: выставляет флаг отмены текущего bootstrap и ждёт его поток
@@ -385,7 +390,9 @@ Any]`), которые строят манифесты объектов, соз�
   после таймаута — `ConflictError` (`409`), ничего не удаляется. Затем под
   `_scale_lock` удаляет Deployment, Service и Job по `TEARDOWN_SELECTOR`. Без
   ожидания bootstrap мог бы создать объект между своими `ensure()` уже после
-  того, как teardown перечислил объекты, и тот пережил бы teardown.
+  того, как teardown перечислил объекты, и тот пережил бы teardown. После
+  удаления под `_boot_lock` выставляется `phase="torn-down"` (ошибка
+  сбрасывается), если новый bootstrap не успел запуститься.
 - `bootstrap(cancel)`, `start_bootstrap()`, `bootstrap_status()`, `status()`.
 
 Ошибки bootstrap не пробрасываются, а записываются в `_boot["error"]`.
@@ -479,7 +486,13 @@ worker'ы восстанавливают свои ключи на следующ
 
 Launcher (`EventBuffer.add`) хранит 50 последних событий. Сообщение, которое
 не является JSON-объектом, сохраняется как `{"type": "raw", "data": "<текст>",
-"ts": …}`.
+"ts": …}`. Под `_lock` каждому событию ставится поле `seq` — монотонный номер
+приёма в этом процессе launcher'а (1, 2, …; поле `seq` из сообщения
+заменяется). Нумерация не сбрасывается при вытеснении старых событий из
+кольца, но начинается заново при перезапуске launcher'а. Клиент запоминает
+`events_seq` из `/api/status` и затем берёт только события с большим `seq`;
+так делает `scripts/demo.sh`. В отличие от `ts`, `seq` не зависит от часов
+узлов. Дашборд `seq` не показывает.
 
 Pub/sub в Redis не хранит сообщения: события, опубликованные, пока launcher
 не подписан (например, во время его перезапуска), теряются.
@@ -611,11 +624,11 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `GET /` | — | `200` HTML-дашборд | — |
 | `GET /api/status` | — | `200` статус (см. ниже) | ошибки k8s/Redis передаются в полях `k8s_error`/`bus`, а не кодом ответа |
 | `POST /api/bootstrap` | — | `202 {"started": true}` | `409` — bootstrap уже выполняется |
-| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `502` — ошибка Kubernetes API |
+| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `409` — нет Deployment `redis-bus` («шина не развёрнута, выполните POST /api/bootstrap», ничего не изменено; также при `count=0`), `502` — ошибка Kubernetes API |
 | `DELETE /api/workers/<name>` | — | `200 {"deployment": bool, "service": bool, "name": "<name>"}` | `400` — имя не `rt-worker-NNN`, `404` — нет ни Deployment, ни Service |
 | `POST /api/pods/<pod>/delete` | — | `200 {"deleted": "<pod>"}` | `400` — недопустимое имя или pod не из rt-demo, `404` — pod не найден |
-| `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | `200 {"cmd": "ping", "receivers": N}` | `400` — неизвестная cmd, `503` — шина недоступна |
-| `POST /api/teardown` | — | `200 {"deleted": {"Deployment": […], "Service": […], "Job": […]}}` после остановки идущего bootstrap | `409` — bootstrap не остановился за 60 с («bootstrap ещё выполняется…», ничего не удалено; повторите), `502` |
+| `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | `200 {"cmd": "ping", "receivers": N}` | `400` — неизвестная cmd, `503` — шина недоступна (`"шина недоступна: <ошибка>; если шина не развёрнута, выполните POST /api/bootstrap"`) |
+| `POST /api/teardown` | — | `200 {"deleted": {"Deployment": […], "Service": […], "Job": […]}}` после остановки идущего bootstrap; фаза bootstrap становится `torn-down` | `409` — bootstrap не остановился за 60 с («bootstrap ещё выполняется…», ничего не удалено; повторите), `502` |
 
 Формат ошибки: `{"error": "<текст>"}`. Соответствие исключений и кодов задано в
 `ERROR_STATUS`:
@@ -650,7 +663,9 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
   "k8s_error": null,
   "bus": "ok",
   "workers_alive": ["rt-worker-001", "…"],
-  "events": [{"type": "pong", "worker": "rt-worker-001", "pod": "…", "node": "…", "ts": 1797665410.1}],
+  "events": [{"type": "pong", "worker": "rt-worker-001", "pod": "…", "node": "…", "ts": 1797665410.1,
+              "seq": 42}],
+  "events_seq": 42,
   "shared": {"dir": "/shared", "files": [{"path": "workers/rt-worker-001.log", "size": 1234,
              "mtime": 1797665410.0, "dir": false}], "truncated": false, "error": null,
              "available": true, "age": 1.2, "unavailable": null}
@@ -668,8 +683,12 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 
 `bootstrap.phase` принимает значения `idle` (bootstrap ни разу не
 запускался), `starting`, `redis`, `bus-init`, `workers`, `done`, `error`,
-`cancelled`. `bus` — `"ok"` или `"down: <ошибка>"`. `events` упорядочены от
-новых к старым.
+`cancelled`, `torn-down` (объекты удалены `POST /api/teardown`, шины нет;
+`POST /api/workers` отвечает `409` до `POST /api/bootstrap`). `bus` — `"ok"`
+или `"down: <ошибка>"`. `events` упорядочены от новых к старым, у каждого
+есть `seq` ([раздел 4](#4-протокол-redis-шины)). `events_seq` — `seq`
+последнего принятого события (`0`, если событий не было); берётся из того же
+снимка буфера, что и `events`.
 
 ---
 
@@ -692,7 +711,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `_boot_lock` | `_boot` (фаза, running, error, времена, runs), `_boot_cancel`, `_boot_thread` | `start_bootstrap`, `_set_phase`, `_finish`, `bootstrap_status`, `teardown` (только чтобы прочитать `_boot_cancel`) |
 | `_scale_lock` | изменение набора worker'ов | `scale`, `delete_worker`, `teardown`, фаза `workers` в `bootstrap` |
 | `_redis_lock` | ленивое создание общего клиента Redis | `redis()` |
-| `EventBuffer._lock` | `deque` событий | `add`, `recent` |
+| `EventBuffer._lock` | `deque` событий и счётчик `seq` | `add`, `recent` |
 | `SharedCache._lock` | кэш списка `/shared` (список, время успеха, ошибка, поток) | `refresh` (только запись результата, не на время `listdir`), `snapshot`, `start` |
 
 Правила:
@@ -785,9 +804,9 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
 | `test_bus_init.py` | `wait_for_bus`, `reset_bus`, `prepare_shared`, `main` |
 | `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost; медленный клиент отключается по дедлайну, предел одновременных подключений), shutdown, `run`, сигналы, `worker_from_env` |
-| `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), status, EventBuffer/подписчик, `K8sOps` с поддельным API, `http_status` |
+| `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), teardown → фаза `torn-down` и `409` у scale без `redis-bus`, status (`events_seq`), EventBuffer (монотонный `seq`, в том числе после вытеснения и из нескольких потоков)/подписчик, `K8sOps` с поддельным API, `http_status` |
 | `test_dashboard.py` | содержимое и экранирование HTML, заголовок `X-RT-Demo` в `fetch()`, предупреждение о недоступной общей папке |
-| `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `/healthz`, HTML `/` |
+| `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `409` у `/api/workers` после teardown, `/healthz`, HTML `/` |
 
 `test_launcher.py` проверяет также `csrf_error`, `carry_over` и
 read-modify-replace в `ensure` (включая повтор при `409` на replace), `SharedCache` (snapshot не трогает ФС, зависший
@@ -820,6 +839,24 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
 `app/` рядом с `tests/`. Если смонтировать один каталог `tests/`, тесты
 импортируют `rt_demo` из `/app` образа, то есть из версии кода на момент сборки
 образа.
+
+Скрипты `scripts/demo.sh` и `scripts/teardown.sh` проверяются без кластера
+stub-тестом (bash, нужен `python3`):
+
+```bash
+tests/scripts/test_demo_stub.sh                  # все сценарии; exit 0, если все прошли
+STUB_VERBOSE=1 tests/scripts/test_demo_stub.sh   # плюс полный вывод каждого прогона
+```
+
+Он кладёт в начало `PATH` фейковые `curl` (отвечает как launcher по
+JSON-состоянию), `kubectl` и `nc`. Сценарии: всё готово (все `✓`, exit 0,
+лог launcher'а сохранён); шина down / фаза `torn-down` (preflight с bootstrap
+при `DEMO_AUTO=1`, отказ «N», таймаут готовности — exit 1); broadcast → `503`;
+в буфере только старые события; перезапуск launcher'а (`events_seq`
+уменьшился); сбой `/api/status` при снятии базового `seq`; сбой `kubectl
+logs` в `teardown.sh` (только предупреждение). Ожидаемый результат —
+`Итого: пройдено N, не пройдено 0`. `unittest discover` этот тест не
+запускает.
 
 ---
 
