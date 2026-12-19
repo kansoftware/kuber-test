@@ -840,6 +840,7 @@ class StatusTest(unittest.TestCase):
             "w",
         ).close()
         la.events.add('{"type":"started","worker":"rt-worker-001"}')
+        la.shared.refresh()
         st = la.status()
         json.dumps(st)  # сериализуется
         self.assertEqual(
@@ -896,6 +897,21 @@ class StatusTest(unittest.TestCase):
             launcher.list_shared(os.path.join(d, "nope"))["files"], []
         )
 
+    def test_status_does_not_touch_filesystem(self) -> None:
+        """status() берёт список общей папки только из кэша (I2)."""
+        la, _, _, _ = make()
+        with (
+            mock.patch.object(
+                launcher, "list_shared", side_effect=AssertionError("listdir")
+            ),
+            mock.patch.object(
+                os, "listdir", side_effect=AssertionError("listdir")
+            ),
+        ):
+            st = la.status()
+        self.assertFalse(st["shared"]["available"])
+        self.assertEqual(st["shared"]["dir"], la.cfg.shared_dir)
+
     def test_pod_summary_terminating(self) -> None:
         """Под с deletionTimestamp отображается как Terminating."""
         p = launcher.pod_summary(
@@ -906,6 +922,133 @@ class StatusTest(unittest.TestCase):
         )
         self.assertEqual(p["phase"], "Terminating")
         self.assertEqual(p["restarts"], 0)
+
+
+class SharedCacheTest(unittest.TestCase):
+    """Кэш списка общей папки и его фоновый поток (I2)."""
+
+    def make_cache(
+        self, lister: Callable[[str], JsonDict]
+    ) -> tuple[launcher.SharedCache, FakeClock]:
+        """SharedCache на каталоге /x с часами FakeClock."""
+        clock = FakeClock()
+        cache = launcher.SharedCache(
+            "/x",
+            lister=lister,
+            clock=clock.time,
+            interval=3.0,
+            stale_after=10.0,
+        )
+        return cache, clock
+
+    @staticmethod
+    def listing(n: int = 1) -> JsonDict:
+        """Результат list_shared с n файлами."""
+        return {
+            "dir": "/x",
+            "files": [
+                {"path": f"f{i}", "size": 0, "mtime": 0.0, "dir": False}
+                for i in range(n)
+            ],
+            "truncated": False,
+            "error": None,
+        }
+
+    def test_before_first_refresh(self) -> None:
+        """До первого обновления папка недоступна, список пуст."""
+        cache, _ = self.make_cache(lambda base: self.listing())
+        snap = cache.snapshot()
+        self.assertFalse(snap["available"])
+        self.assertIsNone(snap["age"])
+        self.assertEqual(snap["files"], [])
+        self.assertIn("ещё не получен", snap["unavailable"])
+        json.dumps(snap)
+
+    def test_fresh_then_stale(self) -> None:
+        """Свежий список доступен; старше stale_after — NFS не отвечает."""
+        cache, clock = self.make_cache(lambda base: self.listing(2))
+        cache.refresh()
+        clock.now += 10.0
+        snap = cache.snapshot()
+        self.assertTrue(snap["available"])
+        self.assertIsNone(snap["unavailable"])
+        self.assertEqual(snap["age"], 10.0)
+        self.assertEqual(len(snap["files"]), 2)
+        clock.now += 0.5
+        snap = cache.snapshot()
+        self.assertFalse(snap["available"])
+        self.assertIn("NFS не отвечает", snap["unavailable"])
+        self.assertIn("10", snap["unavailable"])
+        # Последний известный список остаётся видимым.
+        self.assertEqual(len(snap["files"]), 2)
+
+    def test_lister_exception_kept_as_error(self) -> None:
+        """Исключение lister'а — в error, время успеха не обновляется."""
+        calls: list[int] = []
+
+        def lister(base: str) -> JsonDict:
+            """Первый вызов успешен, следующие падают."""
+            calls.append(1)
+            if len(calls) > 1:
+                raise OSError("Stale file handle")
+            return self.listing()
+
+        cache, clock = self.make_cache(lister)
+        cache.refresh()
+        clock.now += 11.0
+        cache.refresh()
+        snap = cache.snapshot()
+        self.assertIn("Stale file handle", snap["error"])
+        self.assertFalse(snap["available"])
+        self.assertEqual(snap["age"], 11.0)
+
+    def test_hung_lister_blocks_only_its_thread(self) -> None:
+        """Зависший listdir держит только фоновый поток (один на кэш)."""
+        gate = threading.Event()
+        calls: list[int] = []
+
+        def lister(base: str) -> JsonDict:
+            """Первый вызов успешен, второй «висит» до gate."""
+            calls.append(1)
+            if len(calls) > 1:
+                gate.wait(10)
+            return self.listing()
+
+        clock = FakeClock()
+        cache = launcher.SharedCache(
+            "/x", lister=lister, clock=clock.time, interval=0.01
+        )
+        stop = threading.Event()
+        threads_before = threading.active_count()
+        cache.start(stop)
+        cache.start(stop)  # повторный start не создаёт второй поток
+        try:
+            deadline = time.monotonic() + 5
+            while len(calls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(threading.active_count(), threads_before + 1)
+            clock.now += 60.0
+            t0 = time.monotonic()
+            snap = cache.snapshot()
+            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertFalse(snap["available"])
+            self.assertIn("NFS не отвечает", snap["unavailable"])
+            time.sleep(0.05)
+            self.assertEqual(len(calls), 2)  # новых обновлений не было
+        finally:
+            stop.set()
+            gate.set()
+
+    def test_real_listing(self) -> None:
+        """По умолчанию lister — list_shared на настоящем каталоге."""
+        d = tempfile.mkdtemp()
+        open(os.path.join(d, "a"), "w").close()
+        cache = launcher.SharedCache(d)
+        cache.refresh()
+        snap = cache.snapshot()
+        self.assertTrue(snap["available"])
+        self.assertEqual([f["path"] for f in snap["files"]], ["a"])
 
 
 class EventsTest(unittest.TestCase):

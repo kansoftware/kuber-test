@@ -110,7 +110,11 @@ def _events(status: dict[str, Any]) -> str:
 
 
 def _shared(status: dict[str, Any]) -> str:
-    """Список файлов общей папки с пометками о сокращении и ошибке."""
+    """Список файлов общей папки с пометками о сокращении и ошибке.
+
+    Если кэш списка устарел (available=False, например NFS не отвечает),
+    выводится предупреждение с причиной и последний известный список.
+    """
     sh = status.get("shared") or {}
     rows = [
         [
@@ -121,6 +125,13 @@ def _shared(status: dict[str, Any]) -> str:
         for f in sh.get("files") or []
     ]
     note = ""
+    # available отсутствует в старом статусе — тогда папку не помечаем.
+    if sh.get("available") is False:
+        note += (
+            '<p class="err">Общая папка недоступна: '
+            f"{esc(sh.get('unavailable'))}. Показан последний известный "
+            "список.</p>"
+        )
     if sh.get("truncated"):
         note += "<p>Список сокращён.</p>"
     if sh.get("error"):

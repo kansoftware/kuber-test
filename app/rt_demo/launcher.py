@@ -15,6 +15,8 @@
 * :class:`K8sClient` — протокол операций с Kubernetes API, нужных
   launcher'у; :class:`K8sOps` — его реализация поверх
   kubernetes.client, :func:`make_k8s` — создание in-cluster;
+* :class:`SharedCache` — кэш списка общей папки, обновляемый одним
+  фоновым потоком (зависший NFS не блокирует дашборд);
 * :class:`EventBuffer` и :func:`run_subscriber` — последние события
   канала rt:events;
 * :class:`Launcher` — бизнес-логика (bootstrap, scale, удаление,
@@ -59,6 +61,10 @@ _View = TypeVar("_View", bound=Callable[..., Any])
 HTTP_PORT = 8080
 EVENTS_MAXLEN = 50
 SHARED_LIST_CAP = 200
+# Период обновления кэша общей папки и возраст, после которого список
+# считается устаревшим («NFS не отвечает»), секунды.
+SHARED_REFRESH_SEC = 3.0
+SHARED_STALE_SEC = 10.0
 REDIS_READY_TIMEOUT = 180.0
 JOB_GONE_TIMEOUT = 60.0
 JOB_DONE_TIMEOUT = 300.0
@@ -273,6 +279,115 @@ def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> JsonDict:
                 }
             )
     return result
+
+
+class SharedCache:
+    """Кэш списка файлов общей папки, обновляемый одним фоновым потоком.
+
+    Зависший NFS (listdir/stat без ответа) не должен блокировать
+    дашборд: список строит только фоновый поток (:meth:`start`) каждые
+    interval секунд, а :meth:`snapshot` лишь читает кэш и никогда не
+    обращается к файловой системе. Поток один, и одновременно идёт не
+    больше одного обновления: зависший listdir держит только этот поток,
+    новые не создаются. Если последнее успешное обновление старше
+    stale_after секунд, папка считается недоступной («NFS не отвечает»).
+    """
+
+    def __init__(
+        self,
+        base: str,
+        lister: Callable[[str], JsonDict] = list_shared,
+        clock: Callable[[], float] = time.monotonic,
+        interval: float = SHARED_REFRESH_SEC,
+        stale_after: float = SHARED_STALE_SEC,
+    ) -> None:
+        """Создаёт пустой кэш каталога base.
+
+        lister строит список (по умолчанию :func:`list_shared`), clock —
+        монотонные часы; оба подменяются в тестах.
+        """
+        self.base = base
+        self.lister = lister
+        self.clock = clock
+        self.interval = interval
+        self.stale_after = stale_after
+        self._lock = threading.Lock()
+        self._listing: JsonDict | None = None
+        self._ok_at: float | None = None
+        self._error: str | None = None
+        self._thread: threading.Thread | None = None
+
+    def refresh(self) -> None:
+        """Строит список заново и сохраняет его в кэш.
+
+        Исключение lister'а записывается в error; время последнего успеха
+        при этом не меняется. Вызывается фоновым потоком (и тестами).
+        """
+        try:
+            listing = self.lister(self.base)
+        except Exception as exc:  # любая ошибка ФС не роняет поток
+            with self._lock:
+                self._error = f"{self.base}: {exc}"
+            return
+        with self._lock:
+            self._listing = listing
+            self._ok_at = self.clock()
+            self._error = listing.get("error")
+
+    def snapshot(self) -> JsonDict:
+        """Возвращает содержимое кэша для статуса (без обращения к ФС).
+
+        Поля: dir, files, truncated, error (как у :func:`list_shared`),
+        available (свежий ли список), age (секунд с последнего успешного
+        обновления или None), unavailable (причина недоступности или
+        None). При недоступности остаётся последний известный список.
+        """
+        with self._lock:
+            listing = self._listing or {}
+            ok_at = self._ok_at
+            error = self._error
+            files = list(listing.get("files") or [])
+            truncated = bool(listing.get("truncated"))
+        age = None if ok_at is None else max(0.0, self.clock() - ok_at)
+        unavailable: str | None = None
+        if age is None:
+            unavailable = "список ещё не получен"
+        elif age > self.stale_after:
+            unavailable = (
+                f"NFS не отвечает: последнее успешное чтение {age:.0f} с назад"
+            )
+        return {
+            "dir": self.base,
+            "files": files,
+            "truncated": truncated,
+            "error": error,
+            "available": unavailable is None,
+            "age": age,
+            "unavailable": unavailable,
+        }
+
+    def _loop(self, stop: threading.Event) -> None:
+        """Обновляет кэш каждые interval секунд до установки stop."""
+        while not stop.is_set():
+            self.refresh()
+            stop.wait(self.interval)
+
+    def start(self, stop: threading.Event) -> None:
+        """Запускает фоновый daemon-поток обновления (один на кэш).
+
+        Повторный вызов, пока поток жив, ничего не делает.
+        """
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._loop,
+                args=(stop,),
+                name="shared-cache",
+                daemon=True,
+            )
+            thread = self._thread
+        thread.start()
 
 
 # --- адаптер Kubernetes API -----------------------------------------------
@@ -541,6 +656,7 @@ class Launcher:
         max_workers: int = MAX_WORKERS,
         poll_interval: float = POLL_INTERVAL,
         teardown_join_timeout: float = TEARDOWN_JOIN_TIMEOUT,
+        shared: SharedCache | None = None,
     ) -> None:
         """Создаёт launcher.
 
@@ -548,7 +664,8 @@ class Launcher:
         (по умолчанию новый); max_workers — предел для scale;
         poll_interval — шаг опроса при ожиданиях;
         teardown_join_timeout — сколько секунд teardown ждёт остановки
-        отменённого bootstrap'а.
+        отменённого bootstrap'а; shared — кэш списка общей папки (по
+        умолчанию новый на cfg.shared_dir; фоновый поток запускает main).
         """
         self.k8s = k8s
         self.cfg = cfg
@@ -559,6 +676,7 @@ class Launcher:
         self.max_workers = max_workers
         self.poll_interval = poll_interval
         self.teardown_join_timeout = teardown_join_timeout
+        self.shared = shared or SharedCache(cfg.shared_dir)
         self._redis: common.RedisLike | None = None
         self._redis_lock = threading.Lock()
         self._scale_lock = threading.Lock()
@@ -951,7 +1069,8 @@ class Launcher:
         """Собирает статус для API и дашборда.
 
         Ошибки Kubernetes API и шины не пробрасываются, а попадают в поля
-        "k8s_error" и "bus".
+        "k8s_error" и "bus". Список общей папки ("shared") берётся из
+        кэша :class:`SharedCache`, без обращения к файловой системе.
         """
         out: JsonDict = {
             "namespace": self.cfg.namespace,
@@ -963,7 +1082,8 @@ class Launcher:
             "bus": "ok",
             "workers_alive": [],
             "events": self.events.recent(),
-            "shared": list_shared(self.cfg.shared_dir),
+            # Только кэш: зависший NFS не блокирует статус (I2).
+            "shared": self.shared.snapshot(),
         }
         try:
             out["pods"] = sorted(
@@ -1141,6 +1261,7 @@ def main() -> int:
         name="events",
         daemon=True,
     ).start()
+    launcher.shared.start(stop)
     launcher.start_bootstrap()
     app = create_app(launcher)
     log.info("HTTP на 0.0.0.0:%d", HTTP_PORT)

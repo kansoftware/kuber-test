@@ -60,6 +60,9 @@ def sample(**over: Any) -> dict[str, Any]:
             ],
             "truncated": False,
             "error": None,
+            "available": True,
+            "age": 1.0,
+            "unavailable": None,
         },
     }
     st.update(over)
@@ -126,12 +129,31 @@ class DashboardTest(unittest.TestCase):
                 "dir": EVIL,
                 "files": [{"path": EVIL, "size": EVIL, "mtime": EVIL}],
                 "error": EVIL,
+                "available": False,
+                "unavailable": EVIL,
             },
         )
         html = dashboard.render(st)
         self.assertNotIn(EVIL, html)
         self.assertNotIn('alert("x")', html)
         self.assertIn("&lt;script&gt;", html)
+
+    def test_shared_unavailable(self) -> None:
+        """Недоступная общая папка (NFS не отвечает) видна на странице."""
+        ok = dashboard.render(sample())
+        self.assertNotIn("Общая папка недоступна", ok)
+        shared = dict(sample()["shared"])
+        shared.update(
+            available=False,
+            age=42.0,
+            unavailable="NFS не отвечает: последнее успешное чтение 42 с",
+        )
+        html = dashboard.render(sample(shared=shared))
+        self.assertIn("Общая папка недоступна", html)
+        self.assertIn("NFS не отвечает", html)
+        self.assertIn("42 с", html)
+        # последний известный список всё ещё показан
+        self.assertIn("events.log", html)
 
     def test_empty_status(self) -> None:
         """Пустой status отображается как «нет данных»."""
