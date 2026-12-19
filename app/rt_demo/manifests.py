@@ -4,6 +4,8 @@
 
 * константы меток (part-of, role), имён объектов и селекторов;
 * :func:`labels`, :func:`selector` — метки и селектор объекта;
+* ``_security_context`` — securityContext всех контейнеров
+  (allowPrivilegeEscalation: false);
 * :func:`redis_deployment`, :func:`redis_service` — Redis-шина;
 * :func:`bus_init_job` — Job bus-initializer;
 * :func:`worker_name`, :func:`has_port`, :func:`worker_port`,
@@ -93,6 +95,16 @@ def _shared_mount(cfg: Config) -> Manifest:
     return {"name": SHARED_VOLUME, "mountPath": cfg.shared_dir}
 
 
+def _security_context() -> Manifest:
+    """Возвращает securityContext контейнера демо.
+
+    allowPrivilegeEscalation: false — процессы не могут получить больше
+    прав, чем при запуске (setuid и т. п.). readOnlyRootFilesystem не
+    включён: не проверен на живом кластере (возможное усиление).
+    """
+    return {"allowPrivilegeEscalation": False}
+
+
 def _bus_env(cfg: Config) -> list[Manifest]:
     """Возвращает переменные окружения для подключения к шине."""
     return [
@@ -132,6 +144,7 @@ def redis_deployment(cfg: Config) -> Manifest:
         "name": "redis",
         "image": cfg.image,
         "imagePullPolicy": "Never",
+        "securityContext": _security_context(),
         "command": [
             "redis-server",
             "--bind",
@@ -185,6 +198,7 @@ def bus_init_job(cfg: Config) -> Manifest:
         "name": "bus-init",
         "image": cfg.image,
         "imagePullPolicy": "Never",
+        "securityContext": _security_context(),
         "command": ["python3", "-m", "rt_demo.bus_init"],
         "env": _bus_env(cfg) + _downward_env(),
         "volumeMounts": [_shared_mount(cfg)],
@@ -243,6 +257,7 @@ def worker_deployment(cfg: Config, i: int) -> Manifest:
         "name": "worker",
         "image": cfg.image,
         "imagePullPolicy": "Never",
+        "securityContext": _security_context(),
         "command": ["python3", "-m", "rt_demo.worker"],
         "env": [
             {"name": "WORKER_NAME", "value": name},

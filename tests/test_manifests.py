@@ -114,6 +114,19 @@ class GeneralTest(unittest.TestCase):
                     self.assertEqual(c["imagePullPolicy"], "Never")
                     self.assertEqual(c["image"], "rt-demo:1.0")
 
+    def test_no_privilege_escalation_everywhere(self) -> None:
+        """У каждого контейнера allowPrivilegeEscalation: false (m3)."""
+        for obj in all_objects():
+            if obj["kind"] not in ("Deployment", "Job"):
+                continue
+            spec = pod_spec(obj)
+            for c in spec["containers"] + spec.get("initContainers", []):
+                with self.subTest(name=obj["metadata"]["name"]):
+                    self.assertEqual(
+                        c["securityContext"],
+                        {"allowPrivilegeEscalation": False},
+                    )
+
     def test_env_values_are_strings(self) -> None:
         """Значения env заданы строками."""
         for obj in all_objects():
