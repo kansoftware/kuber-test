@@ -73,6 +73,11 @@ spec:
               memory: 64Mi
             limits:
               memory: 256Mi
+          # Как у контейнеров, которые строит launcher (manifests.py).
+          # readOnlyRootFilesystem не задан: на кластере не проверялся
+          # (возможное усиление, см. docs/deployment.md).
+          securityContext:
+            allowPrivilegeEscalation: false
           volumeMounts:
             - name: shared
               mountPath: /shared
