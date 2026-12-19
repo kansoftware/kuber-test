@@ -11,6 +11,7 @@ delete_pod, broadcast, teardown, bootstrap и его отмена, status),
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -82,9 +83,25 @@ class ImportTest(unittest.TestCase):
     """Ленивые импорты тяжёлых зависимостей."""
 
     def test_no_heavy_imports(self) -> None:
-        """Импорт launcher не тянет kubernetes, redis и flask."""
-        for mod in ("kubernetes", "redis", "flask"):
-            self.assertNotIn(mod, sys.modules)
+        """Импорт launcher не тянет kubernetes, redis и flask.
+
+        Проверяется в отдельном процессе: в общем процессе тестов flask
+        мог загрузить test_http (в образе, где flask есть).
+        """
+        code = (
+            "import sys; import rt_demo.launcher, rt_demo.dashboard; "
+            "print(','.join(m for m in ('kubernetes', 'redis', 'flask') "
+            "if m in sys.modules))"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            env=dict(os.environ, PYTHONPATH=_path.APP_DIR),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(out.stdout.strip(), "")
 
 
 class PlanScaleTest(unittest.TestCase):

@@ -1192,12 +1192,14 @@ def create_app(launcher: Launcher) -> Any:
     POST /api/pods/<name>/delete, POST /api/bus/broadcast,
     POST /api/teardown. Изменяющие запросы (не GET/HEAD/OPTIONS) без
     заголовка ``X-RT-Demo: 1`` отклоняются с 403 (:func:`csrf_error`).
-    Ошибки бизнес-логики отображаются в HTTP-коды по ERROR_STATUS.
-    Возвращает flask.Flask
+    Ошибки бизнес-логики отображаются в HTTP-коды по ERROR_STATUS,
+    ошибки werkzeug (404, 405) и непредусмотренные исключения (500) тоже
+    возвращаются как JSON ``{"error": ...}``. Возвращает flask.Flask
     (тип Any: flask не импортируется на уровне модуля).
     """
     # Ленивый импорт (Ruling R1): модуль импортируется и без flask.
     from flask import Flask, Response, jsonify, request
+    from werkzeug.exceptions import HTTPException
 
     from rt_demo import dashboard
 
@@ -1214,6 +1216,25 @@ def create_app(launcher: Launcher) -> Any:
 
     for exc_cls in ERROR_STATUS:
         app.register_error_handler(exc_cls, _error)
+
+    def _http_error(exc: HTTPException) -> Any:
+        """Ответ {"error": ...} для ошибок werkzeug (404, 405 и т. п.)."""
+        # Ответ werkzeug сохраняет код и заголовки (например, Allow у
+        # 405); заменяем только HTML-тело на JSON.
+        resp = exc.get_response()
+        resp.set_data(
+            json.dumps({"error": f"{exc.code} {exc.name}: {exc.description}"})
+        )
+        resp.mimetype = "application/json"
+        return resp
+
+    def _internal_error(exc: Exception) -> Any:
+        """JSON 500 для непредусмотренных исключений (а не HTML Flask)."""
+        log.exception("необработанная ошибка: %s", exc)
+        return jsonify(error=f"внутренняя ошибка: {exc}"), 500
+
+    app.register_error_handler(HTTPException, _http_error)
+    app.register_error_handler(Exception, _internal_error)
 
     @_typed_route(app.before_request)
     def check_csrf() -> None:
