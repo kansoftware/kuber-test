@@ -17,21 +17,22 @@ metadata:
     app.kubernetes.io/part-of: rt-demo
     rt-demo/role: launcher
 rules:
+  # Глаголы — ровно те методы kubernetes.client, которые вызывает
+  # launcher.K8sOps (create/read/replace/list/delete_namespaced_*):
+  # read -> get, replace -> update. patch, watch и pods/log не используются.
   - apiGroups: ["apps"]
     resources: ["deployments"]
-    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+    verbs: ["create", "get", "list", "update", "delete"]
   - apiGroups: [""]
     resources: ["services"]
-    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+    verbs: ["create", "get", "list", "update", "delete"]
+  # Job не заменяется: при каждом bootstrap старый удаляется, новый создаётся.
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["create", "get", "list", "watch", "update", "patch", "delete"]
+    verbs: ["create", "get", "list", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch", "delete"]
-  - apiGroups: [""]
-    resources: ["pods/log"]
-    verbs: ["get"]
+    verbs: ["get", "list", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
