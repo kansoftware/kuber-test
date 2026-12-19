@@ -9,6 +9,7 @@ import unittest
 from typing import Any, cast
 
 import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
+from rt_demo import config
 from rt_demo.config import Config
 
 
@@ -114,6 +115,85 @@ class ValidationTest(unittest.TestCase):
                 with self.assertRaises(ValueError) as ctx:
                     Config.from_env({key: "abc"})
                 self.assertIn(key, str(ctx.exception))
+
+    def test_total_workers_above_max(self) -> None:
+        """TOTAL_WORKERS больше MAX_WORKERS -> ValueError."""
+        self.assertEqual(config.MAX_WORKERS, 200)
+        cfg = Config.from_env({"TOTAL_WORKERS": "200"})
+        self.assertEqual(cfg.total_workers, 200)
+        with self.assertRaises(ValueError) as ctx:
+            Config.from_env({"TOTAL_WORKERS": "201"})
+        self.assertIn("TOTAL_WORKERS", str(ctx.exception))
+
+    def test_port_workers_above_total(self) -> None:
+        """PORT_WORKERS больше TOTAL_WORKERS -> ValueError."""
+        cfg = Config.from_env({"TOTAL_WORKERS": "2", "PORT_WORKERS": "2"})
+        self.assertEqual(cfg.port_workers, 2)
+        with self.assertRaises(ValueError) as ctx:
+            Config.from_env({"TOTAL_WORKERS": "2", "PORT_WORKERS": "3"})
+        self.assertIn("PORT_WORKERS", str(ctx.exception))
+
+    def test_node_port_range(self) -> None:
+        """Порты worker'ов BASE_PORT+1..+PORT_WORKERS — в NodePort."""
+        cfg = Config.from_env({})
+        self.assertEqual(
+            (cfg.node_port_min, cfg.node_port_max), (10000, 20000)
+        )
+        # Ровно на верхней границе — допустимо.
+        ok = Config.from_env({"BASE_PORT": "19997", "PORT_WORKERS": "3"})
+        self.assertEqual(ok.base_port, 19997)
+        bad_envs: list[dict[str, str]] = [
+            {"BASE_PORT": "19998", "PORT_WORKERS": "3"},
+            {"BASE_PORT": "8000"},
+            {"NODE_PORT_MIN": "10002"},
+            {"NODE_PORT_MIN": "30000", "NODE_PORT_MAX": "32767"},
+        ]
+        for env in bad_envs:
+            with self.subTest(env=env):
+                with self.assertRaises(ValueError) as ctx:
+                    Config.from_env(env)
+                self.assertIn("BASE_PORT", str(ctx.exception))
+        # Без портовых worker'ов диапазон не проверяется.
+        cfg0 = Config.from_env({"BASE_PORT": "1", "PORT_WORKERS": "0"})
+        self.assertEqual(cfg0.base_port, 1)
+        moved = Config.from_env(
+            {
+                "NODE_PORT_MIN": "30000",
+                "NODE_PORT_MAX": "32767",
+                "BASE_PORT": "30000",
+            }
+        )
+        self.assertEqual(moved.node_port_min, 30000)
+
+    def test_node_port_bounds(self) -> None:
+        """NODE_PORT_MIN <= NODE_PORT_MAX, оба в 1..65535."""
+        bad_envs: list[dict[str, str]] = [
+            {"NODE_PORT_MIN": "0"},
+            {"NODE_PORT_MAX": "65536"},
+            {"NODE_PORT_MIN": "20001", "NODE_PORT_MAX": "20000"},
+            {"NODE_PORT_MAX": "abc"},
+        ]
+        for env in bad_envs:
+            with self.subTest(env=env):
+                with self.assertRaises(ValueError) as ctx:
+                    Config.from_env(env)
+                self.assertIn("NODE_PORT", str(ctx.exception))
+
+    def test_redis_port_range(self) -> None:
+        """REDIS_PORT вне 1..65535 -> ValueError."""
+        self.assertEqual(
+            Config.from_env({"REDIS_PORT": "65535"}).redis_port, 65535
+        )
+        for value in ("0", "65536"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    Config.from_env({"REDIS_PORT": value})
+                self.assertIn("REDIS_PORT", str(ctx.exception))
+
+    def test_constructor_validates(self) -> None:
+        """Прямой вызов Config(...) проверяет те же ограничения."""
+        with self.assertRaises(ValueError):
+            Config(total_workers=1, port_workers=2)
 
     def test_float_for_int_rejected(self) -> None:
         """Дробное значение для целого поля отклоняется."""

@@ -45,7 +45,7 @@ from typing import Any, Protocol, TypeVar
 
 from rt_demo import common
 from rt_demo import manifests as m
-from rt_demo.config import Config
+from rt_demo.config import MAX_WORKERS, Config
 
 log = logging.getLogger("rt_demo.launcher")
 
@@ -57,7 +57,6 @@ _T = TypeVar("_T")
 _View = TypeVar("_View", bound=Callable[..., Any])
 
 HTTP_PORT = 8080
-MAX_WORKERS = 200
 EVENTS_MAXLEN = 50
 SHARED_LIST_CAP = 200
 REDIS_READY_TIMEOUT = 180.0
