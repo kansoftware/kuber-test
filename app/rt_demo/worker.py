@@ -5,7 +5,9 @@
 * :func:`parse_command` — разбор команды из канала rt:commands;
 * :class:`Worker` — состояние и действия worker'а (регистрация,
   heartbeat, команды, TCP-ответ, остановка);
-* :func:`make_tcp_server` — TCP-сервер, отвечающий строкой RT-SYSTEM-OK;
+* :func:`make_tcp_server` — TCP-сервер, отвечающий строкой RT-SYSTEM-OK
+  (общий дедлайн TCP_DRAIN_TIMEOUT на подключение, не больше
+  TCP_MAX_HANDLERS одновременных подключений);
 * :func:`run` — основной цикл; :func:`worker_from_env` — создание
   worker'а из окружения; :func:`main` — точка входа процесса.
 
@@ -19,7 +21,8 @@ POD_NAME/NODE_NAME (downward API), REDIS_HOST/REDIS_PORT/SHARED_DIR
 - подписка на rt:commands: ping -> PUBLISH pong;
   touch -> файл workers/<name>.touch;
 - LISTEN_PORT>0: TCP-сервер отвечает строкой RT-SYSTEM-OK сразу при
-  подключении;
+  подключении; подключение обслуживается не дольше 2 с, одновременно —
+  не больше 16 (лишние закрываются сразу);
 - SIGTERM: PUBLISH stopping, SREM, строка в events.log, выход 0.
 
 Недоступность Redis не роняет процесс: запись в общую папку продолжается,
@@ -291,20 +294,70 @@ class Worker:
         )
 
 
+# Общий дедлайн на обслуживание одного TCP-подключения, секунды.
+TCP_DRAIN_TIMEOUT = 2.0
+# Наибольшее число одновременно обслуживаемых TCP-подключений.
+TCP_MAX_HANDLERS = 16
+
+
 class _Server(socketserver.ThreadingTCPServer):
-    """Многопоточный TCP-сервер с повторным использованием адреса."""
+    """Многопоточный TCP-сервер с ограничением числа обработчиков.
+
+    Одновременно обслуживается не больше max_handlers подключений
+    (BoundedSemaphore); лишние закрываются сразу, без нового потока,
+    поэтому поток медленных клиентов не плодит потоки без предела.
+    """
 
     allow_reuse_address = True
     daemon_threads = True
 
+    def __init__(
+        self,
+        address: tuple[str, int],
+        handler: type[socketserver.BaseRequestHandler],
+        max_handlers: int,
+    ) -> None:
+        """Создаёт сервер на address с не более max_handlers потоков."""
+        self._slots = threading.BoundedSemaphore(max(1, max_handlers))
+        super().__init__(address, handler)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """Запускает обработчик в потоке или сразу закрывает подключение."""
+        if not self._slots.acquire(blocking=False):
+            log.info("TCP-клиент %s: занято, закрываю", client_address)
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            # Поток не запустился — слот не освободит никто, кроме нас.
+            self._slots.release()
+            raise
+
+    def process_request_thread(
+        self, request: Any, client_address: Any
+    ) -> None:
+        """Обслуживает подключение в потоке и освобождает слот."""
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
 
 def make_tcp_server(
-    worker: Worker, port: int, host: str = "0.0.0.0"
+    worker: Worker,
+    port: int,
+    host: str = "0.0.0.0",
+    drain_timeout: float = TCP_DRAIN_TIMEOUT,
+    max_handlers: int = TCP_MAX_HANDLERS,
 ) -> socketserver.TCPServer:
     """Создаёт (не запускает) TCP-сервер worker'а на host:port.
 
     Сервер сразу при подключении отправляет :meth:`Worker.tcp_response`
     и закрывает запись. port=0 — свободный порт (для тестов).
+    drain_timeout — общий дедлайн на всё подключение (отправка ответа и
+    дочитывание входа): клиент, присылающий по байту, не удержит поток
+    дольше. max_handlers — предел одновременных подключений.
     """
 
     class Handler(socketserver.BaseRequestHandler):
@@ -312,7 +365,9 @@ def make_tcp_server(
 
         def handle(self) -> None:
             """Отправляет ответ и дочитывает вход клиента до EOF."""
+            deadline = time.monotonic() + drain_timeout
             try:
+                self.request.settimeout(drain_timeout)
                 self.request.sendall(worker.tcp_response().encode("utf-8"))
                 self.request.shutdown(socket.SHUT_WR)
             except OSError as exc:
@@ -321,14 +376,25 @@ def make_tcp_server(
             # Дочитать вход клиента до EOF (например, "\n" от `echo | nc`):
             # если закрыть сокет с непрочитанными данными, ядро пошлёт RST
             # вместо FIN и клиент может потерять уже отправленный ответ.
+            # Тайм-аут каждого recv — остаток общего дедлайна, иначе
+            # медленный клиент продлевал бы его каждым байтом.
             try:
-                self.request.settimeout(2.0)
-                while self.request.recv(4096):
-                    pass
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        log.info(
+                            "TCP-клиент %s: дедлайн %.1f с, закрываю",
+                            self.client_address,
+                            drain_timeout,
+                        )
+                        return
+                    self.request.settimeout(left)
+                    if not self.request.recv(4096):
+                        return
             except OSError:
                 pass
 
-    return _Server((host, port), Handler)
+    return _Server((host, port), Handler, max_handlers)
 
 
 def run(worker: Worker, stop: threading.Event, listen_port: int = 0) -> None:

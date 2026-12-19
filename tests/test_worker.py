@@ -364,6 +364,86 @@ class TcpServerTest(WorkerTestBase):
             srv.shutdown()
             srv.server_close()
 
+    def _serve(self, **kw: Any) -> tuple[Any, int]:
+        """Запускает TCP-сервер worker'а в фоне; (сервер, порт).
+
+        kw передаются в make_tcp_server; остановка — в cleanup теста.
+        """
+        srv = wmod.make_tcp_server(self.w, 0, host="127.0.0.1", **kw)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+
+        def stop() -> None:
+            """Останавливает и закрывает сервер."""
+            srv.shutdown()
+            srv.server_close()
+
+        self.addCleanup(stop)
+        return srv, srv.server_address[1]
+
+    @staticmethod
+    def _read_all(s: socket.socket) -> bytes:
+        """Читает из сокета s до EOF."""
+        data = b""
+        while True:
+            chunk = s.recv(4096)
+            if not chunk:
+                return data
+            data += chunk
+
+    def test_trickling_client_cut_by_deadline(self) -> None:
+        """Клиент, шлющий по байту, отключается по общему дедлайну (M4).
+
+        Тайм-аут на каждый recv сбрасывался бы каждым байтом; дедлайн
+        считается на всё дочитывание целиком.
+        """
+        self.w.start()
+        _, port = self._serve(drain_timeout=0.3)
+        with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+            start = time.monotonic()
+            cut = False
+            try:
+                while time.monotonic() - start < 3.0:
+                    s.sendall(b"x")
+                    time.sleep(0.05)
+            except OSError:
+                cut = True
+            elapsed = time.monotonic() - start
+        self.assertTrue(cut, "сервер не закрыл соединение медленного клиента")
+        self.assertLess(elapsed, 2.0)
+
+    def test_connection_cap(self) -> None:
+        """Сверх max_handlers соединения закрываются сразу (M4)."""
+        self.w.start()
+        _, port = self._serve(max_handlers=1, drain_timeout=5.0)
+        holder = socket.create_connection(("127.0.0.1", port), timeout=3)
+        try:
+            # Ответ получен -> обработчик holder'а занят дочитыванием.
+            first = holder.recv(4096)
+            self.assertTrue(first.startswith(b"RT-SYSTEM-OK"))
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                try:
+                    rejected = self._read_all(s)
+                except ConnectionResetError:
+                    rejected = b""
+            self.assertEqual(rejected, b"")
+        finally:
+            holder.close()
+        # Слот освобождается после закрытия holder'а.
+        deadline = time.monotonic() + 3
+        while True:
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as s:
+                try:
+                    data = self._read_all(s)
+                except ConnectionResetError:
+                    data = b""
+            if data.startswith(b"RT-SYSTEM-OK") or (
+                time.monotonic() > deadline
+            ):
+                break
+            time.sleep(0.05)
+        self.assertTrue(data.startswith(b"RT-SYSTEM-OK"))
+
     def test_reply_not_lost_when_client_sends_data(self) -> None:
         r"""Ответ не теряется, если клиент шлёт "\n" до чтения (`echo | nc`).
 
