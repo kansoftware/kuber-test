@@ -10,9 +10,10 @@
 * ``_SCRIPT``, ``_STYLE`` — встроенные JavaScript и CSS страницы.
 
 Все динамические значения экранируются через html.escape. Действия
-выполняются через fetch() к API launcher'а. Страница перезагружается
-JS-таймером каждые 3 с, кроме моментов, когда фокус в поле ввода или идёт
-запрос; без JS — <noscript> meta refresh.
+выполняются через fetch() к API launcher'а с заголовком ``X-RT-Demo: 1``
+(без него изменяющие запросы отвергаются, защита от CSRF). Страница
+перезагружается JS-таймером каждые 3 с, кроме моментов, когда фокус в поле
+ввода или идёт запрос; без JS — <noscript> meta refresh.
 """
 
 import datetime
@@ -155,7 +156,9 @@ async function call(method, url, body) {
   try {
     const opts = {
       method: method,
-      headers: {'Content-Type': 'application/json'},
+      // X-RT-Demo: защита от CSRF (кросс-сайтовая форма не может
+      // добавить свой заголовок); это не аутентификация.
+      headers: {'Content-Type': 'application/json', 'X-RT-Demo': '1'},
     };
     if (body !== undefined) opts.body = JSON.stringify(body);
     const r = await fetch(url, opts);

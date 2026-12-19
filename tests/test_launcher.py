@@ -807,6 +807,35 @@ class BootstrapTest(unittest.TestCase):
         )
 
 
+class CsrfCheckTest(unittest.TestCase):
+    """Проверка заголовка X-RT-Demo: csrf_error() (I1)."""
+
+    def test_safe_methods_pass(self) -> None:
+        """GET/HEAD/OPTIONS проходят без заголовка."""
+        for method in ("GET", "HEAD", "OPTIONS", "get"):
+            with self.subTest(method=method):
+                self.assertIsNone(launcher.csrf_error(method, None))
+
+    def test_mutating_need_header(self) -> None:
+        """POST/PUT/PATCH/DELETE без X-RT-Demo: 1 -> текст ошибки."""
+        self.assertEqual(launcher.CSRF_HEADER, "X-RT-Demo")
+        for method in ("POST", "DELETE", "PUT", "PATCH", "post"):
+            for value in (None, "", "0", "true", " 2 "):
+                with self.subTest(method=method, value=value):
+                    err = launcher.csrf_error(method, value)
+                    self.assertIsNotNone(err)
+                    self.assertIn("X-RT-Demo", str(err))
+            with self.subTest(method=method, value="1"):
+                self.assertIsNone(launcher.csrf_error(method, "1"))
+                self.assertIsNone(launcher.csrf_error(method, " 1 "))
+
+    def test_forbidden_maps_to_403(self) -> None:
+        """ForbiddenError -> HTTP 403."""
+        self.assertEqual(
+            launcher.http_status(launcher.ForbiddenError("x")), 403
+        )
+
+
 class StatusTest(unittest.TestCase):
     """Сводка состояния: status(), list_shared(), pod_summary()."""
 

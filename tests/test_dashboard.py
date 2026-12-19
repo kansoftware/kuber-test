@@ -155,6 +155,12 @@ class DashboardTest(unittest.TestCase):
         # последний известный список всё ещё показан
         self.assertIn("events.log", html)
 
+    def test_fetch_sends_csrf_header(self) -> None:
+        """Все запросы дашборда несут заголовок X-RT-Demo: 1 (I1)."""
+        html = dashboard.render(sample())
+        self.assertIn("'X-RT-Demo': '1'", html)
+        self.assertEqual(html.count("fetch("), 1)
+
     def test_empty_status(self) -> None:
         """Пустой status отображается как «нет данных»."""
         html = dashboard.render({})

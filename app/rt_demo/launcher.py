@@ -7,8 +7,11 @@
 Содержимое модуля:
 
 * исключения :class:`K8sApiError`, :class:`BadRequestError`,
-  :class:`NotFoundError`, :class:`ConflictError`, :class:`CancelledError`
-  и их HTTP-коды (``ERROR_STATUS``, :func:`http_status`);
+  :class:`ForbiddenError`, :class:`NotFoundError`, :class:`ConflictError`,
+  :class:`CancelledError` и их HTTP-коды (``ERROR_STATUS``,
+  :func:`http_status`);
+* :func:`csrf_error` — проверка заголовка ``X-RT-Demo: 1`` у изменяющих
+  запросов (защита от CSRF, не аутентификация);
 * чистые функции: :func:`parse_worker_index`, :func:`plan_scale`,
   :func:`batches`, :func:`validate_count`, :func:`pod_summary`,
   :func:`carry_over`, :func:`list_shared`;
@@ -78,6 +81,11 @@ K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 BROADCAST_COMMANDS = ("ping", "touch")
 # Pod'ы на дашборде: только объекты демо (включая сам launcher).
 POD_SELECTOR = f"{m.PART_OF_KEY}={m.PART_OF_VALUE}"
+# Заголовок, обязательный для изменяющих запросов (защита от CSRF).
+CSRF_HEADER = "X-RT-Demo"
+CSRF_VALUE = "1"
+# Методы, которые ничего не меняют и проходят без заголовка.
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 # --- ошибки ------------------------------------------------------------------
@@ -95,6 +103,10 @@ class K8sApiError(Exception):
 
 class BadRequestError(ValueError):
     """Некорректный запрос (HTTP 400)."""
+
+
+class ForbiddenError(PermissionError):
+    """Запрос отклонён проверкой CSRF-заголовка (HTTP 403)."""
 
 
 class NotFoundError(LookupError):
@@ -1110,6 +1122,7 @@ class Launcher:
 # HTTP-статусы для ошибок бизнес-логики (проверяются без Flask).
 ERROR_STATUS: dict[type[Exception], int] = {
     BadRequestError: 400,
+    ForbiddenError: 403,
     NotFoundError: 404,
     ConflictError: 409,
     CancelledError: 409,  # операция прервана teardown'ом
@@ -1123,6 +1136,30 @@ def http_status(exc: BaseException) -> int:
         if isinstance(exc, cls):
             return code
     return 500
+
+
+def csrf_error(method: str, header: str | None) -> str | None:
+    """Проверяет изменяющий запрос на заголовок X-RT-Demo: 1.
+
+    method — HTTP-метод, header — значение заголовка CSRF_HEADER (None,
+    если его нет). Возвращает текст ошибки для ответа 403 или None, если
+    запрос допустим. Безопасные методы (GET, HEAD, OPTIONS) проходят
+    всегда.
+
+    Это защита только от CSRF: браузер не добавит собственный заголовок
+    к кросс-сайтовой форме или «простому» запросу, а fetch с ним с чужого
+    сайта требует CORS-preflight, который launcher не разрешает. Это НЕ
+    аутентификация: любой, кто достучится до NodePort, пошлёт заголовок
+    сам.
+    """
+    if method.upper() in SAFE_METHODS:
+        return None
+    if (header or "").strip() == CSRF_VALUE:
+        return None
+    return (
+        f"изменяющий запрос требует заголовок {CSRF_HEADER}: {CSRF_VALUE} "
+        "(защита от CSRF)"
+    )
 
 
 def error_message(exc: BaseException) -> str:
@@ -1153,9 +1190,11 @@ def create_app(launcher: Launcher) -> Any:
     Маршруты: GET /healthz, GET /api/status, GET / (HTML),
     POST /api/bootstrap, POST /api/workers, DELETE /api/workers/<name>,
     POST /api/pods/<name>/delete, POST /api/bus/broadcast,
-    POST /api/teardown. Ошибки бизнес-логики отображаются в HTTP-коды
-    по ERROR_STATUS. Возвращает flask.Flask (тип Any: flask не
-    импортируется на уровне модуля).
+    POST /api/teardown. Изменяющие запросы (не GET/HEAD/OPTIONS) без
+    заголовка ``X-RT-Demo: 1`` отклоняются с 403 (:func:`csrf_error`).
+    Ошибки бизнес-логики отображаются в HTTP-коды по ERROR_STATUS.
+    Возвращает flask.Flask
+    (тип Any: flask не импортируется на уровне модуля).
     """
     # Ленивый импорт (Ruling R1): модуль импортируется и без flask.
     from flask import Flask, Response, jsonify, request
@@ -1175,6 +1214,19 @@ def create_app(launcher: Launcher) -> Any:
 
     for exc_cls in ERROR_STATUS:
         app.register_error_handler(exc_cls, _error)
+
+    @_typed_route(app.before_request)
+    def check_csrf() -> None:
+        """Отклоняет изменяющий запрос без X-RT-Demo: 1 (403).
+
+        Запросы, для которых маршрут не найден или метод не разрешён,
+        пропускаются: их ошибку (404/405) сообщит сам Flask.
+        """
+        if request.routing_exception is not None:
+            return
+        err = csrf_error(request.method, request.headers.get(CSRF_HEADER))
+        if err is not None:
+            raise ForbiddenError(err)
 
     @_typed_route(app.get("/healthz"))
     def healthz() -> Any:
