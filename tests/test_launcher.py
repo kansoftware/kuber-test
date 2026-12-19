@@ -608,6 +608,83 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
         self.assertNotIn(("create", "Job", m.BUS_INIT_NAME), k8s.calls)
 
+    def _paused_bootstrap(
+        self, **kw: Any
+    ) -> tuple[launcher.Launcher, FakeK8s, threading.Event]:
+        """Запускает bootstrap, приостановленный на create Service redis-bus.
+
+        Это промежуток между ensure() фазы redis, где _scale_lock не
+        взят. Возвращает (launcher, FakeK8s, gate); bootstrap продолжится
+        после gate.set().
+        """
+        la, k8s, _, _ = make(**kw)
+        k8s.status_hook = ready_hook
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def hook(body: JsonDict) -> None:
+            """Останавливает поток bootstrap на создании Service шины."""
+            if (body["kind"], body["metadata"]["name"]) == (
+                "Service",
+                m.REDIS_NAME,
+            ):
+                entered.set()
+                gate.wait(10)
+
+        k8s.create_hook = hook
+        self.assertTrue(la.start_bootstrap())
+        self.assertTrue(entered.wait(5), "bootstrap не дошёл до Service")
+        return la, k8s, gate
+
+    def test_teardown_waits_for_bootstrap(self) -> None:
+        """Регрессия I4: после teardown не остаётся объектов bootstrap'а.
+
+        Bootstrap стоит между ensure(Deployment) и ensure(Service)
+        redis-bus. Teardown обязан дождаться остановки bootstrap и только
+        потом перечислять и удалять объекты; иначе Service, созданный
+        после удаления, пережил бы teardown.
+        """
+        la, k8s, gate = self._paused_bootstrap()
+        result: dict[str, Any] = {}
+
+        def run_teardown() -> None:
+            """Вызывает teardown в отдельном потоке (как HTTP-запрос)."""
+            result["res"] = la.teardown()
+
+        t = threading.Thread(target=run_teardown, daemon=True)
+        t.start()
+        deadline = time.monotonic() + 5
+        while la._boot_cancel is not None and not la._boot_cancel.is_set():
+            if time.monotonic() > deadline:
+                self.fail("teardown не взвёл флаг отмены")
+            time.sleep(0.005)
+        # teardown ждёт bootstrap, пока тот стоит.
+        t.join(0.2)
+        self.assertTrue(t.is_alive(), "teardown не ждёт bootstrap")
+        gate.set()
+        t.join(5)
+        self.assertFalse(t.is_alive())
+        join_bootstrap(la)
+        self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        for kind in ("Deployment", "Service", "Job"):
+            self.assertEqual(k8s.names(kind), [], kind)
+        self.assertIn(m.REDIS_NAME, result["res"]["deleted"]["Service"])
+
+    def test_teardown_conflict_if_bootstrap_hangs(self) -> None:
+        """Bootstrap не остановился за таймаут -> ConflictError, не удаляем."""
+        la, k8s, gate = self._paused_bootstrap(teardown_join_timeout=0.1)
+        try:
+            with self.assertRaises(launcher.ConflictError):
+                la.teardown()
+            self.assertNotIn(("delete", "Deployment", m.REDIS_NAME), k8s.calls)
+        finally:
+            gate.set()
+            join_bootstrap(la)
+        self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        # После остановки bootstrap teardown проходит.
+        la.teardown()
+        self.assertEqual(k8s.names("Deployment"), [])
+
     def test_scale_works_after_teardown(self) -> None:
         """После teardown работают scale и новый bootstrap."""
         # Регрессия Important #1: teardown не должен ломать scale

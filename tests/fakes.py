@@ -315,7 +315,8 @@ class FakeK8s:
     None/False. ``status_hook(kind, name, obj, n)`` позволяет менять status
     при n-м get (имитация готовности Deployment'а / завершения Job).
     ``lingering[(kind, name)] = k`` — объект остаётся видимым ещё k вызовов
-    get после delete.
+    get после delete. ``create_hook(body)`` вызывается в начале каждого
+    create (например, чтобы приостановить bootstrap между ensure()).
     """
 
     def __init__(self, error_cls: Callable[[int, str], Exception]) -> None:
@@ -334,6 +335,7 @@ class FakeK8s:
         self.lingering: dict[ObjKey, int] = {}
         # (kind, name) -> HTTP-статус: create бросает ошибку с этим статусом.
         self.fail_create: dict[ObjKey, int] = {}
+        self.create_hook: Callable[[JsonDict], object] | None = None
 
     @staticmethod
     def _key(body: JsonDict) -> ObjKey:
@@ -342,6 +344,8 @@ class FakeK8s:
 
     def create(self, body: JsonDict) -> JsonDict:
         """Создаёт объект; 409, если он уже существует."""
+        if self.create_hook is not None:
+            self.create_hook(body)
         key = self._key(body)
         self.calls.append(("create", *key))
         if key in self.fail_create:

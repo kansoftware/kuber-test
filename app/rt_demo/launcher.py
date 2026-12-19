@@ -63,6 +63,8 @@ REDIS_READY_TIMEOUT = 180.0
 JOB_GONE_TIMEOUT = 60.0
 JOB_DONE_TIMEOUT = 300.0
 POLL_INTERVAL = 2.0
+# Сколько teardown ждёт остановки отменённого bootstrap'а.
+TEARDOWN_JOIN_TIMEOUT = 60.0
 
 WORKER_NAME_RE = re.compile(r"^rt-worker-(\d{3,})$")
 # Имя объекта Kubernetes (DNS-1123 subdomain).
@@ -523,12 +525,15 @@ class Launcher:
         events: EventBuffer | None = None,
         max_workers: int = MAX_WORKERS,
         poll_interval: float = POLL_INTERVAL,
+        teardown_join_timeout: float = TEARDOWN_JOIN_TIMEOUT,
     ) -> None:
         """Создаёт launcher.
 
         sleep и clock подменяются в тестах; events — буфер событий шины
         (по умолчанию новый); max_workers — предел для scale;
-        poll_interval — шаг опроса при ожиданиях.
+        poll_interval — шаг опроса при ожиданиях;
+        teardown_join_timeout — сколько секунд teardown ждёт остановки
+        отменённого bootstrap'а.
         """
         self.k8s = k8s
         self.cfg = cfg
@@ -538,6 +543,7 @@ class Launcher:
         self.events = events or EventBuffer()
         self.max_workers = max_workers
         self.poll_interval = poll_interval
+        self.teardown_join_timeout = teardown_join_timeout
         self._redis: common.RedisLike | None = None
         self._redis_lock = threading.Lock()
         self._scale_lock = threading.Lock()
@@ -799,13 +805,30 @@ class Launcher:
     def teardown(self) -> JsonDict:
         """Удаляет Deployment'ы, Service'ы и Job'ы rt-demo, кроме launcher'а.
 
-        Идущий bootstrap отменяется. Возвращает {"deleted": {kind: имена}}.
+        Идущий bootstrap отменяется, и teardown ждёт (до
+        teardown_join_timeout секунд) завершения его потока: иначе
+        bootstrap мог бы создать объект между ensure() уже после того,
+        как teardown перечислил объекты, и тот пережил бы teardown.
+        Если поток не остановился вовремя — ConflictError, ничего не
+        удаляется. Возвращает {"deleted": {kind: имена}}.
         """
         with self._boot_lock:
             cancel = self._boot_cancel
+            thread = self._boot_thread
         if cancel is not None:
             # текущий bootstrap остановится на ближайшей проверке
             cancel.set()
+        if (
+            thread is not None
+            and thread is not threading.current_thread()
+            and thread.is_alive()
+        ):
+            thread.join(self.teardown_join_timeout)
+            if thread.is_alive():
+                raise ConflictError(
+                    "bootstrap ещё выполняется: не остановился за "
+                    f"{self.teardown_join_timeout:.0f} с, повторите teardown"
+                )
         deleted: dict[str, list[str]] = {}
         with self._scale_lock:
             for kind in ("Deployment", "Service", "Job"):
