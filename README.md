@@ -69,7 +69,7 @@ flowchart TB
 | Путь | Назначение |
 |------|------------|
 | `app/rt_demo/` | код: `launcher.py`, `worker.py`, `bus_init.py`, `manifests.py`, `config.py`, `dashboard.py`, `common.py` |
-| `tests/` | unit-тесты (stdlib `unittest`, без кластера и без redis/kubernetes/flask); `fakes.py` — FakeRedis и FakeK8s |
+| `tests/` | unit-тесты (stdlib `unittest`, без кластера и без redis/kubernetes; HTTP-тестам `test_http.py` нужен flask, они выполняются в образе); `fakes.py` — FakeRedis и FakeK8s |
 | `docs/deployment.md` | руководство по развертыванию |
 | `docs/developer.md` | документация программиста |
 | `Dockerfile` | образ `rt-demo:1.0` (FROM `astralinux:1.8`) |
@@ -78,6 +78,7 @@ flowchart TB
 | `k8s/10-shared-storage.yaml` | PV `rt-shared-pv` (NFS) и PVC `rt-shared` |
 | `k8s/20-rbac.yaml` | ServiceAccount, Role и RoleBinding `rt-launcher` |
 | `k8s/30-launcher.yaml` | Deployment `rt-launcher` и Service NodePort 10080 |
+| `k8s/40-networkpolicy.yaml` | NetworkPolicy: к Redis-шине (6379) только pod'ы демо (flannel её не применяет, см. [docs/deployment.md, 2.2](docs/deployment.md#22-networkpolicy-для-redis-шины)) |
 | `scripts/build-image.sh` | сборка образа (обычный пользователь, docker) |
 | `scripts/setup-nfs.sh` | **root:** NFS-сервер на astra-58550 и `nfs-common` на всех узлах |
 | `scripts/load-image.sh` | **root:** импорт образа в containerd на всех узлах |
@@ -96,7 +97,8 @@ flowchart TB
 - На `astra-58550`: docker и образ `astralinux:1.8`, доступ к `dl.astralinux.ru` при сборке.
 - Права root (sudo) на всех трёх узлах. SSH с `astra-58550` на `astra-worker1` и
   `astra-worker2` (по паролю или по ключу).
-- `curl`, `nc` (netcat) и `python3` на машине, где запускается `demo.sh`.
+- `curl`, `nc` (netcat) и `python3` на машине, где запускается `demo.sh`; `deploy.sh` читает
+  `TOTAL_WORKERS` из манифеста через `python3` с PyYAML (без них ждёт 30 worker'ов).
 - Память: около 1,5 Gi на 30 worker'ов, redis и launcher.
 
 ## Быстрый старт
@@ -123,7 +125,9 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
   Deployment'ов worker'ов. В конце он выводит `kubectl -n rt-system get pods -o wide`.
 - Дашборд: <http://192.168.122.60:10080/> (NodePort доступен на любом узле). Страница
   обновляется каждые 3 с и показывает pod'ы, живые worker'ы по heartbeat, последние
-  события шины и файлы в `/shared`.
+  события шины и файлы в `/shared`. Список `/shared` обновляет фоновый поток launcher'а
+  раз в 3 с; если NFS не отвечает больше 10 с, дашборд пишет «Общая папка недоступна»
+  и показывает последний известный список (сам дашборд при этом не зависает).
 - `teardown.sh` сохраняет данные в `/srv/rt-shared` (PV с `Retain`). Повторный
   `deploy.sh` сам снимает старую привязку PV.
 
@@ -153,10 +157,26 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 Переменные `demo.sh`: `LAUNCHER_HOST` (по умолчанию 192.168.122.60), `NODE_IP` — узел для `nc`
 (по умолчанию 192.168.122.95), `DEMO_AUTO=1` — без пауз и без подтверждения teardown.
 
+Адреса кластера в скриптах можно переопределить переменными окружения:
+
+| Переменная | По умолчанию | Скрипты | Назначение |
+|------------|--------------|---------|------------|
+| `LAUNCHER_HOST` | `192.168.122.60` | `deploy.sh`, `demo.sh`, `teardown.sh` | узел, на котором вызывается NodePort 10080 launcher'а (API и дашборд) |
+| `NFS_SERVER` | `192.168.122.60` | `deploy.sh` | NFS-сервер для PV `rt-shared-pv` |
+| `NFS_PATH` | `/srv/rt-shared` | `deploy.sh` | экспортируемый каталог NFS |
+
+`deploy.sh` подставляет `NFS_SERVER`/`NFS_PATH` вместо значений по умолчанию из
+`k8s/10-shared-storage.yaml` при `kubectl apply` (файл не меняется). Подробнее:
+[docs/deployment.md, 4.1](docs/deployment.md#41-scriptsdeploysh).
+
 ## HTTP API launcher'а
 
 Базовый адрес: `http://192.168.122.60:10080`. Тела запросов в JSON
-(`Content-Type: application/json`). Форматы ответов и коды ошибок описаны в
+(`Content-Type: application/json`). Каждый изменяющий запрос (все `POST` и `DELETE`)
+должен содержать заголовок **`X-RT-Demo: 1`**, иначе ответ `403 {"error": …}`. Дашборд
+и скрипты отправляют его сами. Это защита только от CSRF (чужая веб-страница в браузере
+не сможет вызвать API), **а не аутентификация**: любой, кто видит NodePort 10080, может
+вызвать API, добавив заголовок. Форматы ответов и коды ошибок описаны в
 [docs/developer.md, раздел 7](docs/developer.md#7-http-api-launcherа).
 
 | Метод и путь | Тело | Действие |
@@ -169,14 +189,14 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 | `DELETE /api/workers/<name>` | — | удалить Deployment и Service worker'а |
 | `POST /api/pods/<pod>/delete` | — | удалить pod (Deployment пересоздаст его) |
 | `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | команда всем worker'ам через `rt:commands` |
-| `POST /api/teardown` | — | удалить всё с `part-of=rt-demo`, кроме самого launcher'а |
+| `POST /api/teardown` | — | остановить идущий bootstrap и удалить всё с `part-of=rt-demo`, кроме самого launcher'а; 409, если bootstrap не остановился за 60 с |
 
 Примеры:
 
 ```bash
 curl -s http://192.168.122.60:10080/api/status | python3 -m json.tool | less
-curl -X POST -H 'Content-Type: application/json' -d '{"count":10}' http://192.168.122.60:10080/api/workers
-curl -X POST -H 'Content-Type: application/json' -d '{"cmd":"ping"}' http://192.168.122.60:10080/api/bus/broadcast
+curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":10}' http://192.168.122.60:10080/api/workers
+curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"ping"}' http://192.168.122.60:10080/api/bus/broadcast
 ```
 
 ## Конфигурация
@@ -186,8 +206,12 @@ Launcher передаёт нужные из них worker'ам и Job'у. Пос
 `kubectl apply -f k8s/30-launcher.yaml`: launcher перезапустится и повторит bootstrap.
 Основные параметры: `TOTAL_WORKERS` (30), `BATCH_SIZE` (5), `BATCH_DELAY_SEC` (0.5),
 `PORT_WORKERS` (3), `BASE_PORT` (10000), `IMAGE` (`rt-demo:1.0`), `REDIS_HOST`
-(`redis-bus`), `SHARED_DIR` (`/shared`). Полная таблица и особенности (уменьшение числа
-worker'ов, смена портов): [docs/deployment.md, раздел 7](docs/deployment.md#7-изменение-параметров).
+(`redis-bus`), `SHARED_DIR` (`/shared`), `NODE_PORT_MIN`/`NODE_PORT_MAX` (10000/20000 —
+диапазон NodePort кластера). Значения проверяются при старте: `TOTAL_WORKERS` ≤ 200,
+`PORT_WORKERS` ≤ `TOTAL_WORKERS`, порты worker'ов внутри диапазона NodePort и т. д.;
+при нарушении launcher не стартует (`CrashLoopBackOff`, причина — в `kubectl logs`).
+Полная таблица и особенности (уменьшение числа worker'ов, смена портов):
+[docs/deployment.md, раздел 7](docs/deployment.md#7-изменение-параметров).
 
 ## Проверка
 
@@ -223,6 +247,9 @@ worker'ов, смена портов): [docs/deployment.md, раздел 7](docs
 
 ```bash
 python3 -m unittest discover -s tests       # unit-тесты (stdlib, без кластера)
+# HTTP-тесты (tests/test_http.py) требуют flask и на хосте пропускаются; в образе
+# выполняются все тесты:
+docker run --rm -v "$PWD:/src" -w /src rt-demo:1.0 python3 -m unittest discover -s tests
 ~/.local/bin/ruff check app tests           # PEP 8, docstring, аннотации
 ~/.local/bin/ruff format --check app tests
 python3 -m mypy -p rt_demo                  # mypy strict

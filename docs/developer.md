@@ -136,7 +136,7 @@ sequenceDiagram
 │   ├── launcher.py         оркестратор: K8sOps, Launcher, Flask API
 │   └── dashboard.py        HTML-дашборд (чистая функция status → html)
 ├── tests/                  unittest: fakes.py, _path.py, test_*.py
-├── k8s/                    манифесты, применяемые вручную (00–30)
+├── k8s/                    манифесты, применяемые вручную (00–40)
 ├── scripts/                build-image, setup-nfs, load-image, deploy, demo, teardown
 ├── docs/                   deployment.md, developer.md
 ├── legacy/                 прежние launcher_sim.py и redis-test.yaml (не используются)
@@ -174,15 +174,26 @@ flowchart LR
 
 Назначение: неизменяемые настройки из переменных окружения.
 
+- `MAX_WORKERS = 200` — предел числа worker'ов, единственное определение
+  (его импортирует `launcher` для `validate_count`); `MAX_PORT = 65535`.
 - `Config` — `@dataclass(frozen=True)` с полями `namespace`, `image`,
   `total_workers`, `batch_size`, `batch_delay_sec`, `port_workers`,
-  `redis_host`, `redis_port`, `shared_dir`, `base_port`, `pvc_name`. Значения
-  по умолчанию приведены в [deployment.md, раздел 7](deployment.md#7-изменение-параметров).
+  `redis_host`, `redis_port`, `shared_dir`, `base_port`, `pvc_name`,
+  `node_port_min`, `node_port_max`. Значения по умолчанию приведены в
+  [deployment.md, раздел 7](deployment.md#7-изменение-параметров).
+- `Config.__post_init__` проверяет связи между полями и бросает `ValueError`
+  с именем переменной окружения: `TOTAL_WORKERS` в 0..`MAX_WORKERS`,
+  `PORT_WORKERS` в 0..`TOTAL_WORKERS`, `REDIS_PORT`/`NODE_PORT_MIN`/
+  `NODE_PORT_MAX` в 1..65535, `NODE_PORT_MIN ≤ NODE_PORT_MAX`, а при
+  `PORT_WORKERS > 0` порты `BASE_PORT+1 … BASE_PORT+PORT_WORKERS` внутри
+  `NODE_PORT_MIN … NODE_PORT_MAX` (диапазон `--service-node-port-range`).
+  Проверка срабатывает и при создании `Config(...)` в коде и тестах.
 - `Config.from_env(env=None)` читает `os.environ` или переданный `Mapping`.
-- `_get_str`, `_get_int(…, minimum=0)`, `_get_float`: пустое значение или
-  отсутствие переменной даёт значение по умолчанию; мусор, отрицательные числа,
-  `inf`/`nan` дают `ValueError` с именем переменной. Минимум 1 у `BATCH_SIZE`,
-  `REDIS_PORT`, `BASE_PORT`.
+- `_get_str`, `_get_int(…, minimum=0, maximum=None)`, `_get_float`: пустое
+  значение или отсутствие переменной даёт значение по умолчанию; мусор,
+  отрицательные числа, `inf`/`nan` дают `ValueError` с именем переменной.
+  Минимум 1 у `BATCH_SIZE`, `REDIS_PORT`, `BASE_PORT`, `NODE_PORT_MIN`,
+  `NODE_PORT_MAX`; максимум 65535 у `REDIS_PORT`.
 
 Зависимости: только stdlib.
 
@@ -239,7 +250,11 @@ Any]`), которые строят манифесты объектов, соз�
 - `worker_service(cfg, i)` — Service NodePort (`port = targetPort = nodePort =
   BASE_PORT + i`) или `None`.
 
-Во всех контейнерах `imagePullPolicy: Never`.
+Во всех контейнерах `imagePullPolicy: Never` и `securityContext:
+{allowPrivilegeEscalation: false}` (`_security_context()`; у launcher'а то же
+задано в `k8s/30-launcher.yaml`). `readOnlyRootFilesystem` не задаётся: на
+кластере не проверялся (возможное усиление, см.
+[deployment.md, раздел 10](deployment.md#10-безопасность)).
 
 ### 3.4. `bus_init.py`
 
@@ -283,11 +298,19 @@ Any]`), которые строят манифесты объектов, соз�
   - `listen_commands(stop)` — цикл `SUBSCRIBE rt:commands` с
     `get_message(timeout=1.0)`; при ошибке повтор через `retry_sec` (2 с).
   - `bus_ok()`, `shared_files()` (число записей в `workers/`), `tcp_response()`.
-- `make_tcp_server(worker, port)` — `ThreadingTCPServer` (`_Server`,
-  `allow_reuse_address`, `daemon_threads`). Обработчик сразу отправляет
-  строку `RT-SYSTEM-OK: Hello from <name> pod=<pod> node=<node> bus=<ok|down>
-  shared_files=<N>\n`, делает `shutdown(SHUT_WR)` и дочитывает вход клиента
-  до EOF (таймаут 2 с). Иначе ядро ответит RST, и `echo | nc` потеряет ответ.
+- `make_tcp_server(worker, port, host="", drain_timeout=2.0,
+  max_handlers=16)` — `ThreadingTCPServer` (`_Server`, `allow_reuse_address`,
+  `daemon_threads`). Обработчик сразу отправляет строку `RT-SYSTEM-OK: Hello
+  from <name> pod=<pod> node=<node> bus=<ok|down> shared_files=<N>\n`, делает
+  `shutdown(SHUT_WR)` и дочитывает вход клиента до EOF. Иначе ядро ответит
+  RST, и `echo | nc` потеряет ответ. Ограничения против медленных клиентов:
+  - один дедлайн `TCP_DRAIN_TIMEOUT = 2.0` с (`time.monotonic()`) на всё
+    подключение — отправку и дочитывание; клиент, присылающий по байту, будет
+    отключён по дедлайну, а не по таймауту каждого `recv`;
+  - не больше `TCP_MAX_HANDLERS = 16` одновременных подключений
+    (`BoundedSemaphore` в `_Server.process_request`); лишние закрываются сразу,
+    без ответа и без нового потока. Слот освобождается по завершении
+    обработчика.
 - `run(worker, stop, listen_port)` — основной цикл: `start()`, поток
   `commands`, поток `tcp` (если `listen_port > 0`), `heartbeat()` каждые 5 с
   до `stop`, затем `finally`: остановка сервера и `shutdown()`.
@@ -308,20 +331,25 @@ Any]`), которые строят манифесты объектов, соз�
 
 | Группа | Состав |
 |--------|--------|
-| Исключения | `K8sApiError(status, reason)`, `BadRequestError(ValueError)`, `NotFoundError(LookupError)`, `ConflictError(RuntimeError)`, `CancelledError(RuntimeError)`; `ERROR_STATUS`, `http_status()`, `error_message()` |
-| Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=200)` (int или строка цифр, не bool, 0..200), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
-| Kubernetes | `K8sClient` (Protocol: `create`, `replace`, `patch`, `get`, `delete`, `list`); `K8sOps` — реализация поверх `kubernetes.client` для kind `Deployment`, `Service`, `Job`, `Pod` (таблица `_KINDS` → методы `<verb>_namespaced_<kind>`); `make_k8s(cfg)` — in-cluster config |
+| Исключения | `K8sApiError(status, reason)`, `BadRequestError(ValueError)`, `ForbiddenError`, `NotFoundError(LookupError)`, `ConflictError(RuntimeError)`, `CancelledError(RuntimeError)`; `ERROR_STATUS`, `http_status()`, `error_message()` |
+| CSRF | `CSRF_HEADER = "X-RT-Demo"`, `CSRF_VALUE = "1"`, `SAFE_METHODS = {GET, HEAD, OPTIONS}`; `csrf_error(method, header)` — чистая функция: текст ошибки 403 или `None` ([раздел 7](#7-http-api-launcherа)) |
+| Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=MAX_WORKERS)` (int или строка ASCII-цифр, пробелы по краям допускаются, не bool, 0..200; любая ошибка — только `BadRequestError`, например для `'²'`, `'٣'`, `'-1'`, `'1e3'`), `carry_over(body, current)` (копия body с `resourceVersion` текущего объекта, у Service ещё `clusterIP`, `clusterIPs`, `ipFamilies` — `SERVICE_KEEP_FIELDS`), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
+| Kubernetes | `K8sClient` (Protocol: `create`, `replace`, `get`, `delete`, `list`; `replace` — один PUT, без внутреннего GET); `K8sOps` — реализация поверх `kubernetes.client` для kind `Deployment`, `Service`, `Job`, `Pod` (таблица `_KINDS` → методы `<verb>_namespaced_<kind>`); `make_k8s(cfg)` — in-cluster config |
+| Общая папка | `SharedCache(base, lister=list_shared, clock=time.monotonic, interval=3.0, stale_after=10.0)`: `start(stop)` запускает один daemon-поток `shared-cache`, который раз в `SHARED_REFRESH_SEC = 3` с вызывает `refresh()`; `snapshot()` только читает кэш и никогда не обращается к ФС ([раздел 8.1](#81-launcher)) |
 | События | `EventBuffer` — потокобезопасная `deque(maxlen=50)`, `recent()` возвращает события, новые первыми; не-JSON сохраняется как `{"type":"raw","data":…}`. `run_subscriber(redis_factory, events, stop)` — `SUBSCRIBE rt:events` с экспоненциальной паузой 1→30 с при ошибках |
 | Бизнес-логика | `Launcher` (см. ниже) |
 | HTTP | `create_app(launcher)` — Flask; `_typed_route` — типизация декораторов Flask для mypy |
-| Точка входа | `main()`: логирование, SIGTERM → `SystemExit(0)`, `Config.from_env()`, `make_k8s`, `Launcher`, поток `events`, `start_bootstrap()`, `app.run(host="0.0.0.0", port=8080, threaded=True)` |
+| Точка входа | `main()`: логирование, SIGTERM → `SystemExit(0)`, `Config.from_env()`, `make_k8s`, `Launcher`, поток `events`, `launcher.shared.start(stop)`, `start_bootstrap()`, `app.run(host="0.0.0.0", port=8080, threaded=True)` — встроенный сервер werkzeug |
 
 Методы `Launcher`:
 
 - `redis()` — один кэшированный клиент (создаётся под `_redis_lock`).
-- `ensure(body)`: `create`; при `409` для Service выполняет `patch`, для
-  остальных kind — `replace` (с `resourceVersion` текущего объекта).
-  Возвращает `"created"`, `"patched"` или `"replaced"`.
+- `ensure(body)`: `create`; при `409` для всех kind — read-modify-replace:
+  `get` текущего объекта, `carry_over` (перенос `resourceVersion`, у Service ещё
+  `clusterIP`, `clusterIPs`, `ipFamilies`), `replace`. Объект приводится точно
+  к манифесту (у Service исчезают порты, которых нет в манифесте). Если объект
+  пропал между `409` и `get`, выполняется повторный `create`. Возвращает
+  `"created"` или `"replaced"`.
 - `_wait`, `wait_deployment_ready` (`readyReplicas ≥ 1`, 180 с), `wait_gone`
   (60 с), `wait_job` (`succeeded ≥ 1`; ошибка при условии `Failed=True` или
   `failed > backoffLimit`; 300 с). Опрос каждые `poll_interval` (2 с), время
@@ -332,12 +360,21 @@ Any]`), которые строят манифесты объектов, соз�
   больше `count`, создаёт недостающих. Возвращает `{"count", "created",
   "deleted"}`.
 - `delete_worker(name)`, `delete_pod(name)` (только pod'ы с `part-of=rt-demo`),
-  `broadcast(cmd)`, `teardown()`.
+  `broadcast(cmd)`.
+- `teardown()`: выставляет флаг отмены текущего bootstrap и ждёт его поток
+  (`join` с таймаутом `teardown_join_timeout`, по умолчанию
+  `TEARDOWN_JOIN_TIMEOUT = 60` с, внедряется в конструктор). Если поток жив
+  после таймаута — `ConflictError` (`409`), ничего не удаляется. Затем под
+  `_scale_lock` удаляет Deployment, Service и Job по `TEARDOWN_SELECTOR`. Без
+  ожидания bootstrap мог бы создать объект между своими `ensure()` уже после
+  того, как teardown перечислил объекты, и тот пережил бы teardown.
 - `bootstrap(cancel)`, `start_bootstrap()`, `bootstrap_status()`, `status()`.
 
 Ошибки bootstrap не пробрасываются, а записываются в `_boot["error"]`.
 `status()` не падает при недоступности Kubernetes или Redis: ошибка
-попадает в `k8s_error` или в `bus = "down: …"`.
+попадает в `k8s_error` или в `bus = "down: …"`. Поле `shared` берётся из
+`SharedCache.snapshot()`, поэтому `status()` (а с ним дашборд и
+`/api/status`) не блокируется зависшим NFS.
 
 ### 3.7. `dashboard.py`
 
@@ -348,8 +385,12 @@ Any]`), которые строят манифесты объектов, соз�
   инъекция в скрипт.
 - Разделы: шапка (namespace, фаза bootstrap, число запусков, шина), управление
   (Bootstrap, масштабирование, ping, touch, Teardown), pod'ы, живые worker'ы по
-  heartbeat, последние события шины, общая папка.
-- JS (`_SCRIPT`) вызывает API через `fetch()` и показывает код и тело ответа.
+  heartbeat, последние события шины, общая папка. Если `shared.available`
+  ложно, над списком выводится красная строка «Общая папка недоступна:
+  <причина>. Показан последний известный список.»
+- JS (`_SCRIPT`) вызывает API через `fetch()` с заголовками
+  `Content-Type: application/json` и `X-RT-Demo: 1` и показывает код и тело
+  ответа.
   Страница перезагружается каждые `REFRESH_SEC = 3` с, кроме моментов, когда
   фокус в поле ввода или идёт запрос. Без JS работает `<noscript>` meta
   refresh.
@@ -468,7 +509,8 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli PUBLISH rt:commands ping
 | `app.kubernetes.io/part-of` | `rt-demo` |
 | `rt-demo/role` | `launcher`, `bus`, `bus-init`, `worker` |
 
-PV, PVC и Namespace помечены только `part-of`. Селекторы:
+PV, PVC, Namespace и NetworkPolicy `redis-bus-ingress` помечены только
+`part-of`. Селекторы:
 
 | Где | Селектор | Назначение |
 |-----|----------|------------|
@@ -489,25 +531,60 @@ Pod'ы Job получают от Job-контроллера ещё и собст
 namespace `rt-system`. Других прав у launcher'а нет: ClusterRole не создаётся,
 PV и Namespace launcher не трогает.
 
-| apiGroup | Ресурс | Глаголы | Где используется |
-|----------|--------|---------|------------------|
-| `apps` | deployments | create, get, list, watch, update, patch, delete | ensure, scale, teardown, status |
-| `""` | services | create, get, list, watch, update, patch, delete | ensure (patch при 409), scale, teardown |
-| `batch` | jobs | create, get, list, watch, update, patch, delete | bootstrap, teardown |
-| `""` | pods | get, list, watch, delete | status, `delete_pod` |
-| `""` | pods/log | get | в коде сейчас не используется |
+Role выдаёт ровно те глаголы, которые вызывает код. Все вызовы идут через
+`K8sOps._call(verb, kind)` → метод `<verb>_namespaced_<kind>` клиента;
+`read_*` соответствует глаголу RBAC `get`, `replace_*` — `update`.
 
-Если добавляется работа с новым kind (ConfigMap и т. п.), добавьте правило в
-Role и строку в `launcher._KINDS`.
+| apiGroup | Ресурс | Глаголы | Методы клиента и где используются |
+|----------|--------|---------|-----------------------------------|
+| `apps` | deployments | create, get, list, update, delete | `create`/`read`/`replace` — `ensure` (read-modify-replace при 409); `read` — `wait_deployment_ready`; `list` — scale, teardown, status; `delete` — scale, `delete_worker`, teardown |
+| `""` | services | create, get, list, update, delete | `create`/`read`/`replace` — `ensure`; `list` — scale, teardown; `delete` — scale, `delete_worker`, teardown |
+| `batch` | jobs | create, get, list, delete | `create`, `delete` — bootstrap (Job пересоздаётся, а не заменяется, поэтому `update` не нужен); `read` — `wait_job`, `wait_gone`; `list`, `delete` — teardown |
+| `""` | pods | get, list, delete | `read` — `delete_pod` (проверка принадлежности к rt-demo); `list` — status; `delete` — `delete_pod` |
+
+`patch`, `watch` и `pods/log` не используются и не выдаются (раньше Role
+включала их «на будущее»; это отличие от первоначального плана сделано
+намеренно, по принципу минимальных прав).
+
+Если добавляется работа с новым kind (ConfigMap и т. п.) или новый вызов API
+(например, `patch` или `watch`), добавьте правило или глагол в Role и строку в
+`launcher._KINDS`. Без этого вызов на кластере вернёт `403 Forbidden`
+(в API launcher'а — `502`); unit-тесты с `FakeK8s` этого не заметят.
 
 ---
 
 ## 7. HTTP API launcher'а
 
-Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080`. Тела запросов
+Flask на `0.0.0.0:8080` в pod'е (встроенный сервер werkzeug,
+`app.run(threaded=True)`: для демо достаточно, для production не
+предназначен), снаружи — `http://<узел>:10080`. Тела запросов
 читаются через `request.get_json(silent=True)`: заголовок
 `Content-Type: application/json` обязателен, иначе тело считается пустым `{}`.
 Ответы — JSON, кроме `/` (HTML) и `/healthz` (text/plain).
+
+**Заголовок `X-RT-Demo: 1`.** Хук `before_request` (`check_csrf`) вызывает
+`csrf_error(request.method, request.headers.get("X-RT-Demo"))`. Для любого
+метода, кроме `GET`, `HEAD` и `OPTIONS` (то есть для всех `POST` и `DELETE`
+ниже), заголовок должен иметь значение `1` (пробелы по краям допускаются),
+иначе ответ `403 {"error": "изменяющий запрос требует заголовок X-RT-Demo: 1
+(защита от CSRF)"}` и обработчик не вызывается. Запросы к несуществующему
+маршруту или с неразрешённым методом хук пропускает, и они получают `404`/
+`405`, а не `403`. Это защита **только от CSRF**: браузер не добавит
+собственный заголовок к кросс-сайтовой форме, а `fetch` с ним с чужого сайта
+требует CORS-preflight, который launcher не разрешает. Это **не
+аутентификация**: любой клиент в сети добавит заголовок сам
+([deployment.md, раздел 10](deployment.md#10-безопасность)). Дашборд и скрипты
+отправляют заголовок сами.
+
+```bash
+curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' \
+     -d '{"count":10}' http://192.168.122.60:10080/api/workers
+curl -X DELETE -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/workers/rt-worker-010
+curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
+```
+
+Во всех строках с `POST`/`DELETE` возможен также `403` — нет заголовка
+`X-RT-Demo: 1`.
 
 | Метод и путь | Тело запроса | Успешный ответ | Ошибки |
 |--------------|--------------|----------------|--------|
@@ -515,11 +592,11 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 | `GET /` | — | `200` HTML-дашборд | — |
 | `GET /api/status` | — | `200` статус (см. ниже) | ошибки k8s/Redis передаются в полях `k8s_error`/`bus`, а не кодом ответа |
 | `POST /api/bootstrap` | — | `202 {"started": true}` | `409` — bootstrap уже выполняется |
-| `POST /api/workers` | `{"count": N}`, N — int или строка цифр, 0..200 | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `502` — ошибка Kubernetes API |
+| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `502` — ошибка Kubernetes API |
 | `DELETE /api/workers/<name>` | — | `200 {"deployment": bool, "service": bool, "name": "<name>"}` | `400` — имя не `rt-worker-NNN`, `404` — нет ни Deployment, ни Service |
 | `POST /api/pods/<pod>/delete` | — | `200 {"deleted": "<pod>"}` | `400` — недопустимое имя или pod не из rt-demo, `404` — pod не найден |
 | `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | `200 {"cmd": "ping", "receivers": N}` | `400` — неизвестная cmd, `503` — шина недоступна |
-| `POST /api/teardown` | — | `200 {"deleted": {"Deployment": […], "Service": […], "Job": […]}}` | `502` |
+| `POST /api/teardown` | — | `200 {"deleted": {"Deployment": […], "Service": […], "Job": […]}}` после остановки идущего bootstrap | `409` — bootstrap не остановился за 60 с («bootstrap ещё выполняется…», ничего не удалено; повторите), `502` |
 
 Формат ошибки: `{"error": "<текст>"}`. Соответствие исключений и кодов задано в
 `ERROR_STATUS`:
@@ -527,14 +604,17 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 | Исключение | Код |
 |------------|-----|
 | `BadRequestError` | 400 |
+| `ForbiddenError` (нет `X-RT-Demo: 1`) | 403 |
 | `NotFoundError` | 404 |
 | `ConflictError` | 409 |
 | `CancelledError` | 409 |
 | `K8sApiError` | 502, текст `Kubernetes API: <status> <reason>` |
-| другие | 500 (обработчик Flask по умолчанию, HTML) |
+| ошибки маршрутизации werkzeug (`HTTPException`) | их код: `404` (нет маршрута), `405` (метод не разрешён, заголовок `Allow` сохраняется); тело `{"error": "<код> <имя>: <описание>"}` |
+| любые другие исключения | `500 {"error": "внутренняя ошибка: …"}`, трассировка пишется в лог launcher'а |
 
-`http_status()` для прочих исключений возвращает 500, но обработчики
-регистрируются только для классов из `ERROR_STATUS`.
+Обработчики регистрируются для каждого класса из `ERROR_STATUS`, для
+`HTTPException` и для `Exception`, поэтому **все** ошибки API — JSON (раньше
+404/405/500 отдавались HTML-страницей Flask).
 
 Ответ `GET /api/status`:
 
@@ -553,9 +633,19 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
   "workers_alive": ["rt-worker-001", "…"],
   "events": [{"type": "pong", "worker": "rt-worker-001", "pod": "…", "node": "…", "ts": 1797665410.1}],
   "shared": {"dir": "/shared", "files": [{"path": "workers/rt-worker-001.log", "size": 1234,
-             "mtime": 1797665410.0, "dir": false}], "truncated": false, "error": null}
+             "mtime": 1797665410.0, "dir": false}], "truncated": false, "error": null,
+             "available": true, "age": 1.2, "unavailable": null}
 }
 ```
+
+`shared` — снимок кэша `SharedCache` (обновляется фоновым потоком раз в 3 с):
+`age` — секунд с последнего успешного чтения (`null`, если чтений ещё не
+было); `available` ложно, если успешного чтения не было или оно старше 10 с
+(`SHARED_STALE_SEC`); тогда `unavailable` содержит причину (`"список ещё не
+получен"` или `"NFS не отвечает: последнее успешное чтение 42 с назад"`), а
+`files` — последний известный список. `error` — ошибка чтения: исключение
+последней попытки или ошибка, которую `list_shared` записала при последнем
+успешном обновлении (иначе `null`).
 
 `bootstrap.phase` принимает значения `idle` (bootstrap ни разу не
 запускался), `starting`, `redis`, `bus-init`, `workers`, `done`, `error`,
@@ -574,6 +664,7 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 | запросы HTTP | werkzeug, по потоку на запрос | методы `Launcher` |
 | `events` (daemon) | `main()` | `run_subscriber`: `rt:events` → `EventBuffer` |
 | `bootstrap` (daemon) | `start_bootstrap()` | `Launcher.bootstrap(cancel)` |
+| `shared-cache` (daemon) | `main()` → `launcher.shared.start(stop)` | `SharedCache._loop`: `refresh()` (список `/shared`) раз в 3 с до `stop` |
 
 Блокировки `Launcher`:
 
@@ -583,15 +674,23 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 | `_scale_lock` | изменение набора worker'ов | `scale`, `delete_worker`, `teardown`, фаза `workers` в `bootstrap` |
 | `_redis_lock` | ленивое создание общего клиента Redis | `redis()` |
 | `EventBuffer._lock` | `deque` событий | `add`, `recent` |
+| `SharedCache._lock` | кэш списка `/shared` (список, время успеха, ошибка, поток) | `refresh` (только запись результата, не на время `listdir`), `snapshot`, `start` |
 
 Правила:
 
 - Только один bootstrap одновременно: `start_bootstrap()` под `_boot_lock`
   проверяет `running` и возвращает `False`, в API это даёт `409`.
 - У каждого запуска bootstrap свой `threading.Event` для отмены. `teardown()`
-  выставляет флаг текущего запуска, а затем под `_scale_lock` удаляет объекты.
-  Фаза `workers` выполняется под `_scale_lock`, поэтому teardown дождётся
-  окончания текущей пачки, а bootstrap увидит отмену перед следующей.
+  выставляет флаг текущего запуска, ждёт (`join`, до 60 с) завершения потока
+  bootstrap и только затем под `_scale_lock` удаляет объекты. Bootstrap
+  проверяет отмену между шагами и при каждом опросе в ожиданиях (раз в 2 с).
+  Если поток не завершился за таймаут, teardown отвечает `409` и ничего не
+  удаляет. Поток не ждёт сам себя (`thread is not current_thread()`).
+- Список `/shared` строит только поток `shared-cache`, последовательно: в
+  каждый момент идёт не больше одного чтения. Зависший на NFS `listdir`
+  блокирует только этот поток (новые не создаются); HTTP-потоки читают
+  `snapshot()` под коротким `_lock` и не ждут ФС. `/healthz` кэш не
+  использует.
 - `scale` не отменяется teardown'ом (ему `cancel` не передаётся), но
   сериализован с ним через `_scale_lock`.
 - Блокировки не вкладываются друг в друга с ожиданием
@@ -607,7 +706,7 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 |-------|--------|
 | главный | `run()`: heartbeat каждые 5 с через `stop.wait(5)` |
 | `commands` (daemon) | `listen_commands(stop)` |
-| `tcp` (daemon) | `server.serve_forever()`, на каждое соединение отдельный daemon-поток (`ThreadingTCPServer`) |
+| `tcp` (daemon) | `server.serve_forever()`, на каждое соединение отдельный daemon-поток (`ThreadingTCPServer`), но не больше 16 одновременно (`BoundedSemaphore`; лишние подключения закрываются сразу), каждый живёт не дольше 2 с |
 | `signal-<N>` (daemon) | `stop.set()` из обработчика сигнала |
 
 Общее состояние — флаг `stop` (`threading.Event`) и клиент Redis. Явных
@@ -624,7 +723,10 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 ### 9.1. Устройство
 
 - Только stdlib `unittest`, без кластера, сети и пакетов
-  `redis`/`kubernetes`/`flask`.
+  `redis`/`kubernetes`. Исключение — `tests/test_http.py`: ему нужен flask,
+  поэтому на хосте (где flask нет) все его тесты пропускаются
+  (`unittest.skipUnless`), а **выполняются они только в образе**
+  `rt-demo:1.0` (см. [9.2](#92-запуск)).
 - `tests/_path.py` добавляет `<repo>/app` в `sys.path`. Каждый тестовый модуль
   начинается с `import _path  # noqa: F401`: `unittest discover -s tests`
   запускает тесты как модули верхнего уровня, и пакет `rt_demo` иначе не
@@ -644,7 +746,12 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
     `a=b,c!=d`. `status_hook(kind, name, obj, n)` меняет `status` при n-м `get`
     (имитация готовности Deployment или завершения Job);
     `lingering[(kind, name)] = k` оставляет объект видимым ещё `k` вызовов
-    `get` после `delete`. `names(kind)` возвращает имена объектов.
+    `get` после `delete`. `create_hook(body)` вызывается в начале каждого
+    `create` (так тест приостанавливает bootstrap между `ensure()`).
+    Как настоящий API, `FakeK8s` назначает `resourceVersion` и `clusterIP`/
+    `clusterIPs` Service'а; `replace` с устаревшим `resourceVersion` даёт
+    `409`, Service без `resourceVersion` или с изменённым `clusterIP` — `422`.
+    `names(kind)` возвращает имена объектов.
 - Время в тестах launcher'а и bus_init подменяется `FakeClock` (внедряемые
   `sleep`/`clock`), поэтому ожидания по 180–300 с проходят мгновенно.
 - Логгер `rt_demo` заглушается в `setUpModule` (NullHandler), `assertLogs`
@@ -652,15 +759,19 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 
 | Файл | Что проверяет |
 |------|---------------|
-| `test_config.py` | значения по умолчанию, разбор env, ошибки |
+| `test_config.py` | значения по умолчанию, разбор env, ошибки, ограничения между полями (`MAX_WORKERS`, `PORT_WORKERS`, диапазон NodePort, `REDIS_PORT`) |
 | `test_manifests.py` | метки, Redis, Job, Deployment и Service worker'ов |
 | `test_bus_init.py` | `wait_for_bus`, `reset_bus`, `prepare_shared`, `main` |
-| `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost), shutdown, `run`, сигналы, `worker_from_env` |
+| `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost; медленный клиент отключается по дедлайну, предел одновременных подключений), shutdown, `run`, сигналы, `worker_from_env` |
 | `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), status, EventBuffer/подписчик, `K8sOps` с поддельным API, `http_status` |
-| `test_dashboard.py` | содержимое и экранирование HTML |
+| `test_dashboard.py` | содержимое и экранирование HTML, заголовок `X-RT-Demo` в `fetch()`, предупреждение о недоступной общей папке |
+| `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `/healthz`, HTML `/` |
 
-`create_app` (Flask) и `make_k8s` (kubernetes) unit-тестами не покрыты: на хосте
-нет этих пакетов. Они проверяются на кластере (чек-лист из
+`test_launcher.py` проверяет также `csrf_error`, `carry_over` и
+read-modify-replace в `ensure`, `SharedCache` (snapshot не трогает ФС, зависший
+lister не плодит потоки, устаревание через 10 с) и ожидание bootstrap в
+`teardown` (включая `409` по таймауту). `make_k8s` (kubernetes) unit-тестами
+не покрыт; он проверяется на кластере (чек-лист из
 [deployment.md, раздел 5](deployment.md#5-проверка-после-развертывания)).
 
 ### 9.2. Запуск
@@ -668,20 +779,22 @@ Flask на `0.0.0.0:8080` в pod'е, снаружи — `http://<узел>:10080
 Из корня репозитория:
 
 ```bash
-python3 -m unittest discover -s tests                 # все тесты
+python3 -m unittest discover -s tests                 # все тесты (test_http.py пропускается: нет flask)
 python3 -m unittest discover -s tests -p 'test_worker.py' -v
 python3 -m unittest discover -s tests -k BootstrapTest   # фильтр по имени (с учётом регистра)
 ```
 
-Внутри образа (Python и библиотеки той же версии, что на кластере). Тесты в
-образ не копируются, поэтому монтируется весь репозиторий:
+Внутри образа (Python и библиотеки той же версии, что на кластере, включая
+flask). **HTTP-тесты `tests/test_http.py` выполняются только здесь**; на хосте
+в выводе они видны как `skipped`. Тесты в образ не копируются, поэтому
+монтируется весь репозиторий:
 
 ```bash
 docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
     python3 -m unittest discover -s tests
 ```
 
-Монтируйте именно корень репозитория, а не только `tests/`: `_path.py` берёт
+Ожидаемый результат: `OK` без `skipped`. Монтируйте именно корень репозитория, а не только `tests/`: `_path.py` берёт
 `app/` рядом с `tests/`. Если смонтировать один каталог `tests/`, тесты
 импортируют `rt_demo` из `/app` образа, то есть из версии кода на момент сборки
 образа.
@@ -698,7 +811,8 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
 | ruff (формат) | `~/.local/bin/ruff format --check app tests` | `N files already formatted` |
 | mypy (код) | `python3 -m mypy -p rt_demo` | `Success: no issues found` |
 | mypy (тесты) | `python3 -m mypy tests` | `Success: no issues found` |
-| тесты | `python3 -m unittest discover -s tests` | `OK` |
+| тесты (хост) | `python3 -m unittest discover -s tests` | `OK (skipped=N)` — пропущены только HTTP-тесты |
+| тесты (образ) | `docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 python3 -m unittest discover -s tests` | `OK`, без пропусков |
 
 Автоисправление: `~/.local/bin/ruff check --fix app tests` и
 `~/.local/bin/ruff format app tests`.
@@ -804,7 +918,7 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
    удалит объект автоматически: на нём метка `part-of=rt-demo`, а роль не
    `launcher`.
 4. Если нужен новый kind (например, StatefulSet или ConfigMap), добавьте его в
-   `launcher._KINDS`, в Role (`k8s/20-rbac.yaml`), в цикл kind'ов в
+   `launcher._KINDS`, в Role (`k8s/20-rbac.yaml`, только нужные глаголы), в цикл kind'ов в
    `Launcher.teardown()` и в `teardown.sh` (`kubectl delete deploy,svc,job,…`).
 5. Тесты: `tests/test_collector.py` (с `import _path`), проверки манифеста в
    `test_manifests.py`, шаг bootstrap в `test_launcher.BootstrapTest`.
@@ -819,7 +933,9 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
    `_get_str`/`_get_int`/`_get_float`.
 2. Если параметр нужен Job или worker'ам, передайте его через env в
    `manifests.py` (например, в `_bus_env`).
-3. Тест в `test_config.py`; описание в таблицах `README.md` и
+3. Ограничения между полями — в `Config.__post_init__` (`ValueError` с именем
+   переменной).
+4. Тест в `test_config.py`; описание в таблицах `README.md` и
    `docs/deployment.md`.
 
 ---
@@ -830,18 +946,25 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
   намного старше сервера, и его модели не десериализуют часть объектов сервера
   (новые поля и enum'ы). Поэтому `K8sOps` вызывает все методы API с
   `_preload_content=False` и сам разбирает JSON-ответ в обычные `dict`.
-  Объекты для `create`/`replace`/`patch` передаются как `dict`, а не как модели
+  Объекты для `create`/`replace` передаются как `dict`, а не как модели
   клиента.
-- **Patch Service.** `K8sOps.patch` передаёт полный манифест как тело patch.
-  Клиент 22.6 отправляет его как `strategic-merge-patch+json`, поэтому поля,
-  которых нет в манифесте (например, `clusterIP`), сохраняются.
+- **Replace Service.** При `409` Service заменяется целиком (PUT), а не
+  patch'ем: иначе strategic-merge сохранял бы порты, которых уже нет в
+  манифесте. Неизменяемые поля (`clusterIP`, `clusterIPs`, `ipFamilies`) и
+  `resourceVersion` переносятся из текущего объекта (`carry_over`); поля,
+  которые сервер заполняет по умолчанию (например, `sessionAffinity`), он
+  заполнит снова.
 - **Нет авторизации и TLS в API.** Любой, кто видит NodePort 10080 (или
   `port-forward --address 0.0.0.0`), может удалять pod'ы и выполнять teardown.
+  Заголовок `X-RT-Demo: 1` защищает только от CSRF, не от прямых запросов.
   Используйте только в изолированной демо-сети.
-- **Flask dev server** (`app.run(threaded=True)`, werkzeug). Он не
-  предназначен для production, но для одного launcher'а в демо его достаточно.
-  В логе pod'а при старте появляется предупреждение werkzeug о development
-  server.
+- **Flask dev server** (`app.run(threaded=True)`, встроенный сервер werkzeug).
+  Он не предназначен для production, но для одного launcher'а в демо его
+  достаточно. В логе pod'а при старте появляется предупреждение werkzeug о
+  development server.
+- **NetworkPolicy не применяется.** `k8s/40-networkpolicy.yaml` ограничивает
+  доступ к Redis только pod'ами демо, но CNI кластера — flannel, которая
+  NetworkPolicy игнорирует ([deployment.md, 2.2](deployment.md#22-networkpolicy-для-redis-шины)).
 - **Один launcher.** Deployment с `replicas: 1` и `strategy: Recreate`. Состояние
   bootstrap и буфер событий хранятся в памяти и теряются при перезапуске.
   Bootstrap идемпотентен, поэтому повторный запуск безопасен.
@@ -850,14 +973,22 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
 - **Шина без гарантий доставки.** Redis pub/sub без хранения; Redis без
   сохранения на диск, и при его перезапуске данные шины пропадают (worker'ы
   восстанавливают регистрацию сами).
-- **Bootstrap очищает шину.** Каждый bootstrap (в том числе после перезапуска
-  launcher'а) удаляет `rt:*`; на время до следующего heartbeat
-  `workers_alive` и `SCARD rt:workers` показывают меньше worker'ов.
+- **Bootstrap очищает шину при каждом перезапуске launcher'а.** Так задумано
+  (поведение из плана): каждый bootstrap, в том числе автоматический при
+  старте нового pod'а launcher'а, пересоздаёт Job `bus-initializer`, а тот
+  удаляет все ключи `rt:*`. Последствия: до следующего heartbeat (≤ 5 с)
+  `workers_alive` и `SCARD rt:workers` показывают меньше worker'ов; затем
+  каждый работающий worker заново регистрируется (`SADD` вернул 1) и
+  публикует лишнее событие `started`, хотя его pod не перезапускался.
 - **Общая папка растёт без ограничений**: логи только дописываются.
   `list_shared` показывает не больше 200 записей на каталог.
-- **Лимит масштабирования** — `MAX_WORKERS = 200` (константа в коде). Реальный
-  предел задают память узлов и диапазон имён `rt-worker-NNN`.
+- **Лимит масштабирования** — `config.MAX_WORKERS = 200` (константа в коде,
+  ограничивает и `TOTAL_WORKERS`, и `count` в API). Реальный предел задают
+  память узлов.
 - **NodePort равен номеру порта worker'а** (`BASE_PORT + i`), поэтому
-  `BASE_PORT + PORT_WORKERS` должен попадать в диапазон NodePort кластера.
+  `BASE_PORT + 1 … BASE_PORT + PORT_WORKERS` должны попадать в диапазон
+  NodePort кластера. Launcher проверяет это при старте по `NODE_PORT_MIN`/
+  `NODE_PORT_MAX` (по умолчанию 10000/20000); сам диапазон кластера он не
+  читает, поэтому переменные нужно согласовать с `--service-node-port-range`.
 - **`imagePullPolicy: Never`**: образ нужно вручную загрузить на каждый узел,
   включая узлы, добавленные позже.
