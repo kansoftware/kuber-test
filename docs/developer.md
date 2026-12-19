@@ -216,7 +216,15 @@ flowchart LR
   [раздел 4](#4-протокол-redis-шины)).
 - `iso_now()` — время UTC в ISO 8601 до секунд; `format_line(event, worker,
   pod, node)` — строка лога общей папки; `append_line(path, line)` дописывает
-  строку в файл и создаёт каталоги при необходимости.
+  строку в файл и создаёт каталоги при необходимости. Файл открывается через
+  `os.open(O_WRONLY|O_APPEND|O_CREAT)`, строка пишется одним `os.write` под
+  эксклюзивной `fcntl.lockf(LOCK_EX)`; блокировка снимается в `finally`.
+  Зачем: в `events.log` одновременно пишут pod'ы с разных узлов, а `O_APPEND`
+  на NFS не атомарен между клиентами — каждый клиент сам вычисляет конец
+  файла, и параллельные записи затирают друг друга (NUL-байты, пропавшие
+  строки). Блокировки NFSv4 встроены в протокол и действуют между клиентами
+  (rpc.statd не нужен). Если `lockf` возвращает `ENOLCK`, строка пишется без
+  блокировки, а предупреждение логируется один раз на процесс.
 - `setup_logging(name)` настраивает корневой логгер: stdout, INFO, формат
   `%(asctime)s %(name)s %(levelname)s %(message)s`.
 
@@ -505,7 +513,8 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli PUBLISH rt:commands ping
 
 Формат строки: `<ISO 8601 UTC> worker=<name> pod=<pod> node=<node> event=<event>`.
 
-Файлы только дописываются, ротации нет.
+Файлы только дописываются, ротации нет. Каждая строка дописывается под
+`fcntl.lockf` (см. `append_line` в [разделе 3.2](#32-commonpy)).
 
 ---
 
@@ -773,6 +782,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 |------|---------------|
 | `test_config.py` | значения по умолчанию, разбор env, ошибки, ограничения между полями (`MAX_WORKERS`, `PORT_WORKERS`, диапазон NodePort, `REDIS_PORT`) |
 | `test_manifests.py` | метки, Redis, Job, Deployment и Service worker'ов |
+| `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
 | `test_bus_init.py` | `wait_for_bus`, `reset_bus`, `prepare_shared`, `main` |
 | `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost; медленный клиент отключается по дедлайну, предел одновременных подключений), shutdown, `run`, сигналы, `worker_from_env` |
 | `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), status, EventBuffer/подписчик, `K8sOps` с поддельным API, `http_status` |

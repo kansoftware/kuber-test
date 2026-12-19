@@ -10,7 +10,8 @@
   bus_init (настоящий ``redis.Redis`` и тестовые фейки ему соответствуют);
 * :func:`connect_redis` — создание клиента redis;
 * :func:`event_message` — JSON-сообщение для канала ``rt:events``;
-* :func:`format_line`, :func:`append_line` — строки логов общей папки;
+* :func:`format_line`, :func:`append_line` — строки логов общей папки
+  (запись под ``fcntl.lockf``: ``O_APPEND`` на NFS не атомарен);
 * :func:`setup_logging` — настройка логирования процесса в stdout.
 
 Пакет redis импортируется лениво (Ruling R1), поэтому модуль
@@ -18,6 +19,8 @@
 """
 
 import datetime
+import errno
+import fcntl
 import importlib
 import json
 import logging
@@ -33,6 +36,11 @@ EVENTS_CHANNEL = "rt:events"
 COMMANDS_CHANNEL = "rt:commands"
 WORKERS_SET = "rt:workers"
 BUS_READY_KEY = "rt:bus:ready"
+
+_log = logging.getLogger("rt_demo.common")
+
+# Предупреждение о ENOLCK в append_line уже выведено (один раз на процесс).
+_lock_unsupported_warned = False
 
 
 class PubSubLike(Protocol):
@@ -145,10 +153,50 @@ def format_line(
 
 
 def append_line(path: str, line: str) -> None:
-    """Дописывает строку line в файл path, создавая каталоги при нужде."""
+    """Дописывает строку line в файл path, создавая каталоги при нужде.
+
+    Запись идёт под эксклюзивной блокировкой ``fcntl.lockf`` на весь
+    файл, строка пишется одним ``os.write``. Причина: в events.log
+    одновременно пишут pod'ы с разных узлов, а ``O_APPEND`` на NFS не
+    атомарен между клиентами — смещение конца файла каждый клиент
+    вычисляет сам, и параллельные записи затирают друг друга (в файле
+    появляются NUL-байты и пропадают строки). Блокировки NFSv4 входят
+    в протокол и действуют между клиентами. Блокировка снимается в
+    ``finally``, даже если запись завершилась ошибкой.
+
+    Если сервер не поддерживает блокировки (``lockf`` → ``ENOLCK``),
+    строка пишется без блокировки; предупреждение логируется один раз
+    на процесс.
+    """
+    global _lock_unsupported_warned
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "a", encoding="utf-8") as f:
-        f.write(line.rstrip("\n") + "\n")
+    data = (line.rstrip("\n") + "\n").encode("utf-8")
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        locked = True
+        try:
+            # Явное начало 0 и длина 0: блокируется весь файл, включая
+            # будущий конец, независимо от текущего смещения fd.
+            fcntl.lockf(fd, fcntl.LOCK_EX, 0, 0, os.SEEK_SET)
+        except OSError as exc:
+            if exc.errno != errno.ENOLCK:
+                raise
+            locked = False
+            if not _lock_unsupported_warned:
+                _lock_unsupported_warned = True
+                _log.warning(
+                    "lockf не поддерживается (%s): %s и дальнейшие "
+                    "строки пишутся без блокировки",
+                    exc,
+                    path,
+                )
+        try:
+            os.write(fd, data)
+        finally:
+            if locked:
+                fcntl.lockf(fd, fcntl.LOCK_UN, 0, 0, os.SEEK_SET)
+    finally:
+        os.close(fd)
 
 
 def setup_logging(name: str) -> logging.Logger:
