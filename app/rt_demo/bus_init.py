@@ -1,0 +1,85 @@
+"""Job bus-initializer: подготовка Redis-шины и общей папки.
+
+1. PING до успеха (таймаут 120 с; по таймауту — выход 1, Job перезапустит);
+2. удалить ключи rt:*, SET rt:bus:ready 1, PUBLISH rt:events {"type":"bus-ready"};
+3. создать <shared>/workers/ и <shared>/events.log, дописать строку "bus initialized".
+"""
+import logging
+import os
+import sys
+import time
+from typing import Callable, Mapping, Optional
+
+from rt_demo import common
+from rt_demo.config import Config
+
+log = logging.getLogger("rt_demo.bus_init")
+
+PING_TIMEOUT_SEC = 120
+PING_INTERVAL_SEC = 2
+
+
+def wait_for_bus(r, timeout: float = PING_TIMEOUT_SEC, interval: float = PING_INTERVAL_SEC,
+                 sleep: Callable[[float], None] = time.sleep,
+                 clock: Callable[[], float] = time.monotonic) -> None:
+    """Повторяет PING до успеха; по истечении timeout бросает TimeoutError."""
+    deadline = clock() + timeout
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            if r.ping():
+                log.info("redis отвечает на PING (попытка %d)", attempt)
+                return
+        except Exception as exc:  # noqa: BLE001 — любая ошибка соединения
+            log.info("redis недоступен (попытка %d): %s", attempt, exc)
+        if clock() >= deadline:
+            raise TimeoutError(f"redis не ответил на PING за {timeout} с")
+        sleep(interval)
+
+
+def reset_bus(r, pod: Optional[str] = None, node: Optional[str] = None) -> int:
+    """Удаляет rt:*, ставит флаг готовности, публикует bus-ready. Возвращает число удалённых ключей."""
+    keys = list(r.scan_iter(match="rt:*"))
+    deleted = r.delete(*keys) if keys else 0
+    r.set(common.BUS_READY_KEY, "1")
+    r.publish(common.EVENTS_CHANNEL, common.event_message("bus-ready", pod=pod, node=node))
+    log.info("удалено ключей rt:*: %d; rt:bus:ready=1; опубликовано bus-ready", deleted)
+    return deleted
+
+
+def prepare_shared(shared_dir: str, pod: str = "-", node: str = "-") -> None:
+    os.makedirs(os.path.join(shared_dir, "workers"), exist_ok=True)
+    common.append_line(
+        os.path.join(shared_dir, "events.log"),
+        common.format_line("bus initialized", worker="bus-initializer", pod=pod, node=node),
+    )
+    log.info("общая папка %s подготовлена", shared_dir)
+
+
+def main(env: Optional[Mapping[str, str]] = None,
+         redis_factory: Callable = common.connect_redis,
+         sleep: Callable[[float], None] = time.sleep,
+         clock: Callable[[], float] = time.monotonic) -> int:
+    if env is None:
+        env = os.environ
+    cfg = Config.from_env(env)
+    pod = env.get("POD_NAME") or "-"
+    node = env.get("NODE_NAME") or "-"
+    log.info("bus-initializer: redis=%s:%d shared=%s pod=%s node=%s",
+             cfg.redis_host, cfg.redis_port, cfg.shared_dir, pod, node)
+    r = redis_factory(cfg)
+    try:
+        wait_for_bus(r, sleep=sleep, clock=clock)
+    except TimeoutError as exc:
+        log.error("%s", exc)
+        return 1
+    reset_bus(r, pod=pod, node=node)
+    prepare_shared(cfg.shared_dir, pod=pod, node=node)
+    log.info("шина инициализирована")
+    return 0
+
+
+if __name__ == "__main__":
+    common.setup_logging("rt_demo.bus_init")
+    sys.exit(main())
