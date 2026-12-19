@@ -1,5 +1,13 @@
 """Конфигурация rt-demo из переменных окружения.
 
+Содержимое модуля:
+
+* :class:`Config` — неизменяемый набор настроек (namespace, образ,
+  число worker'ов, параметры пачек, адрес Redis, общая папка, порты);
+* :meth:`Config.from_env` — чтение настроек из окружения;
+* ``_get_str``, ``_get_int``, ``_get_float`` — разбор отдельных
+  переменных с проверкой.
+
 Пустая или отсутствующая переменная означает значение по умолчанию.
 Числовые значения проверяются: мусор и отрицательные числа -> ValueError.
 """
@@ -11,6 +19,7 @@ from dataclasses import dataclass
 
 
 def _get_str(env: Mapping[str, str], key: str, default: str) -> str:
+    """Возвращает строку env[key] без пробелов по краям или default."""
     raw = env.get(key)
     if raw is None or raw.strip() == "":
         return default
@@ -20,6 +29,10 @@ def _get_str(env: Mapping[str, str], key: str, default: str) -> str:
 def _get_int(
     env: Mapping[str, str], key: str, default: int, minimum: int = 0
 ) -> int:
+    """Возвращает целое env[key] или default.
+
+    Бросает ValueError, если значение не целое или меньше minimum.
+    """
     raw = env.get(key)
     if raw is None or raw.strip() == "":
         return default
@@ -37,6 +50,10 @@ def _get_int(
 
 
 def _get_float(env: Mapping[str, str], key: str, default: float) -> float:
+    """Возвращает неотрицательное конечное число env[key] или default.
+
+    Бросает ValueError для нечисловых, бесконечных и отрицательных значений.
+    """
     raw = env.get(key)
     if raw is None or raw.strip() == "":
         return default
@@ -53,6 +70,13 @@ def _get_float(env: Mapping[str, str], key: str, default: float) -> float:
 
 @dataclass(frozen=True)
 class Config:
+    """Настройки rt-demo; значения по умолчанию совпадают с манифестами.
+
+    Атрибуты соответствуют переменным окружения NAMESPACE, IMAGE,
+    TOTAL_WORKERS, BATCH_SIZE, BATCH_DELAY_SEC, PORT_WORKERS, REDIS_HOST,
+    REDIS_PORT, SHARED_DIR, BASE_PORT, PVC_NAME.
+    """
+
     namespace: str = "rt-system"
     image: str = "rt-demo:1.0"
     total_workers: int = 30
@@ -67,6 +91,10 @@ class Config:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "Config":
+        """Создаёт Config из env (по умолчанию — os.environ).
+
+        Бросает ValueError при некорректных числовых значениях.
+        """
         if env is None:
             env = os.environ
         d = cls()

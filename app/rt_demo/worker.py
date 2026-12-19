@@ -1,12 +1,25 @@
 """Процесс worker'а rt-demo.
 
-env: WORKER_NAME, LISTEN_PORT (0 — без TCP-сервера), POD_NAME/NODE_NAME (downward API),
-REDIS_HOST/REDIS_PORT/SHARED_DIR (через Config).
+Содержимое модуля:
 
-- старт: SADD rt:workers, HSET rt:worker:<name>, PUBLISH started, строка в events.log;
+* :func:`parse_command` — разбор команды из канала rt:commands;
+* :class:`Worker` — состояние и действия worker'а (регистрация,
+  heartbeat, команды, TCP-ответ, остановка);
+* :func:`make_tcp_server` — TCP-сервер, отвечающий строкой RT-SYSTEM-OK;
+* :func:`run` — основной цикл; :func:`worker_from_env` — создание
+  worker'а из окружения; :func:`main` — точка входа процесса.
+
+Окружение: WORKER_NAME, LISTEN_PORT (0 — без TCP-сервера),
+POD_NAME/NODE_NAME (downward API), REDIS_HOST/REDIS_PORT/SHARED_DIR
+(через Config).
+
+- старт: SADD rt:workers, HSET rt:worker:<name>, PUBLISH started,
+  строка в events.log;
 - каждые 5 с: SET rt:hb:<name> <ts> EX 15 + строка в workers/<name>.log;
-- подписка на rt:commands: ping -> PUBLISH pong; touch -> файл workers/<name>.touch;
-- LISTEN_PORT>0: TCP-сервер отвечает строкой RT-SYSTEM-OK сразу при подключении;
+- подписка на rt:commands: ping -> PUBLISH pong;
+  touch -> файл workers/<name>.touch;
+- LISTEN_PORT>0: TCP-сервер отвечает строкой RT-SYSTEM-OK сразу при
+  подключении;
 - SIGTERM: PUBLISH stopping, SREM, строка в events.log, выход 0.
 
 Недоступность Redis не роняет процесс: запись в общую папку продолжается,
@@ -23,6 +36,8 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Mapping
+from types import FrameType
+from typing import Any
 
 from rt_demo import common
 from rt_demo.config import Config
@@ -35,14 +50,18 @@ RETRY_SEC = 2.0
 KNOWN_COMMANDS = ("ping", "touch")
 
 
-def parse_command(payload) -> str | None:
-    """JSON {"cmd": "ping"|"touch"} или строка "ping"/"touch"; иначе None."""
+def parse_command(payload: Any) -> str | None:
+    """Возвращает имя известной команды из сообщения или None.
+
+    Принимаются JSON ``{"cmd": "ping"|"touch"}`` и простая строка
+    "ping"/"touch" (str или bytes); всё остальное даёт None.
+    """
     if payload is None:
         return None
     if isinstance(payload, bytes):
         payload = payload.decode("utf-8", errors="replace")
     text = str(payload).strip()
-    cmd = text
+    cmd: Any = text
     if text.startswith("{"):
         try:
             data = json.loads(text)
@@ -55,7 +74,21 @@ def parse_command(payload) -> str | None:
 
 
 class Worker:
-    def __init__(self, name: str, pod: str, node: str, shared_dir: str, redis):
+    """Worker rt-demo: регистрация на шине, heartbeat, команды, TCP-ответ.
+
+    Ошибки шины не пробрасываются наружу: worker продолжает писать в
+    общую папку и повторяет регистрацию на следующем heartbeat.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        pod: str,
+        node: str,
+        shared_dir: str,
+        redis: common.RedisLike,
+    ) -> None:
+        """Создаёт worker'а; redis — клиент шины (соединение ленивое)."""
         self.name = name
         self.pod = pod
         self.node = node
@@ -69,31 +102,38 @@ class Worker:
     # --- пути и строки -------------------------------------------------
     @property
     def workers_dir(self) -> str:
+        """Каталог <shared>/workers с логами и touch-файлами worker'ов."""
         return os.path.join(self.shared_dir, "workers")
 
     @property
     def events_log(self) -> str:
+        """Общий журнал событий <shared>/events.log."""
         return os.path.join(self.shared_dir, "events.log")
 
     @property
     def worker_log(self) -> str:
+        """Личный лог heartbeat'ов worker'а workers/<name>.log."""
         return os.path.join(self.workers_dir, f"{self.name}.log")
 
     @property
     def touch_file(self) -> str:
+        """Файл, создаваемый командой touch: workers/<name>.touch."""
         return os.path.join(self.workers_dir, f"{self.name}.touch")
 
     def _line(self, event: str) -> str:
+        """Строка лога общей папки с данными этого worker'а."""
         return common.format_line(
             event, worker=self.name, pod=self.pod, node=self.node
         )
 
     def _event(self, type_: str) -> str:
+        """JSON-событие шины с данными этого worker'а."""
         return common.event_message(
             type_, worker=self.name, pod=self.pod, node=self.node
         )
 
     def _write(self, path: str, event: str) -> None:
+        """Дописывает событие в файл; ошибку записи только логирует."""
         try:
             common.append_line(path, self._line(event))
         except OSError as exc:
@@ -101,11 +141,12 @@ class Worker:
 
     # --- жизненный цикл ------------------------------------------------
     def register(self) -> bool:
-        """Идемпотентная регистрация на шине; True при успехе. Ошибки шины не пробрасываются.
+        """Регистрирует worker'а на шине (идемпотентно); True при успехе.
 
-        Вызывается при старте и на каждом heartbeat: после рестарта Redis или повторного
-        bus-initializer (удаление rt:*) worker сам восстанавливает SADD/HSET.
-        Событие started публикуется, только если worker отсутствовал в rt:workers.
+        Ошибки шины не пробрасываются. Вызывается при старте и на каждом
+        heartbeat: после рестарта Redis или повторного bus-initializer
+        (удаление rt:*) worker сам восстанавливает SADD/HSET. Событие
+        started публикуется, только если worker отсутствовал в rt:workers.
         """
         try:
             added = self.redis.sadd(common.WORKERS_SET, self.name)
@@ -121,7 +162,7 @@ class Worker:
                 self.redis.publish(
                     common.EVENTS_CHANNEL, self._event("started")
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # шина недоступна — повторим позже
             self.registered = False
             log.warning("шина недоступна, регистрация отложена: %s", exc)
             return False
@@ -137,6 +178,10 @@ class Worker:
         return True
 
     def start(self) -> bool:
+        """Готовит каталог, пишет started в events.log и регистрируется.
+
+        Возвращает результат :meth:`register`.
+        """
         try:
             os.makedirs(self.workers_dir, exist_ok=True)
         except OSError as exc:
@@ -145,6 +190,7 @@ class Worker:
         return self.register()
 
     def heartbeat(self) -> None:
+        """Пишет heartbeat в лог и (при доступной шине) ключ rt:hb:<name>."""
         self._write(self.worker_log, "heartbeat")
         if not self.register():
             return
@@ -154,22 +200,28 @@ class Worker:
                 str(time.time()),
                 ex=HEARTBEAT_TTL_SEC,
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # шина down — файл уже записан
             log.warning("heartbeat в шину не записан: %s", exc)
 
     def shutdown(self) -> None:
+        """Снимает worker'а с шины и пишет stopping в events.log."""
         try:
             self.redis.publish(common.EVENTS_CHANNEL, self._event("stopping"))
             self.redis.srem(common.WORKERS_SET, self.name)
-            # heartbeat убираем сразу, чтобы дашборд не показывал pod живым ещё 15 с
+            # heartbeat убираем сразу, чтобы дашборд не показывал pod
+            # живым ещё 15 с
             self.redis.delete(common.hb_key(self.name))
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # шина недоступна — снимаемся только в файле
             log.warning("шина недоступна при остановке: %s", exc)
         self._write(self.events_log, "stopping")
         log.info("остановлен: %s", self.name)
 
     # --- команды -------------------------------------------------------
-    def handle_command(self, payload) -> None:
+    def handle_command(self, payload: Any) -> None:
+        """Выполняет команду из rt:commands (ping или touch).
+
+        Неизвестные команды и ошибки выполнения только логируются.
+        """
         cmd = parse_command(payload)
         if cmd is None:
             log.info("неизвестная команда проигнорирована: %r", payload)
@@ -185,7 +237,7 @@ class Worker:
                 self.redis.publish(
                     common.EVENTS_CHANNEL, self._event("touched")
                 )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # команда не должна ронять поток подписки
             log.warning("ошибка выполнения команды %s: %s", cmd, exc)
 
     def listen_commands(self, stop: threading.Event) -> None:
@@ -200,7 +252,7 @@ class Worker:
                     msg = pubsub.get_message(timeout=1.0)
                     if msg and msg.get("type") == "message":
                         self.handle_command(msg.get("data"))
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:  # шина недоступна — переподключение
                 log.warning(
                     "подписка прервана, повтор через %.1f с: %s",
                     self.retry_sec,
@@ -211,31 +263,37 @@ class Worker:
                 if pubsub is not None:
                     try:
                         pubsub.close()
-                    except Exception:  # noqa: BLE001
+                    except Exception:  # закрытие при сбое шины — не важно
                         pass
 
     # --- TCP-ответ -----------------------------------------------------
     def bus_ok(self) -> bool:
+        """Возвращает True, если шина отвечает на PING."""
         try:
             return bool(self.redis.ping())
-        except Exception:  # noqa: BLE001
+        except Exception:  # любая ошибка соединения = шина down
             return False
 
     def shared_files(self) -> int:
+        """Возвращает число файлов в workers/ (0, если каталог недоступен)."""
         try:
             return len(os.listdir(self.workers_dir))
         except OSError:
             return 0
 
     def tcp_response(self) -> str:
+        """Строка ответа TCP-клиенту (с переводом строки)."""
         bus = "ok" if self.bus_ok() else "down"
         return (
-            f"RT-SYSTEM-OK: Hello from {self.name} pod={self.pod} node={self.node} "
+            f"RT-SYSTEM-OK: Hello from {self.name} "
+            f"pod={self.pod} node={self.node} "
             f"bus={bus} shared_files={self.shared_files()}\n"
         )
 
 
 class _Server(socketserver.ThreadingTCPServer):
+    """Многопоточный TCP-сервер с повторным использованием адреса."""
+
     allow_reuse_address = True
     daemon_threads = True
 
@@ -243,8 +301,17 @@ class _Server(socketserver.ThreadingTCPServer):
 def make_tcp_server(
     worker: Worker, port: int, host: str = "0.0.0.0"
 ) -> socketserver.TCPServer:
+    """Создаёт (не запускает) TCP-сервер worker'а на host:port.
+
+    Сервер сразу при подключении отправляет :meth:`Worker.tcp_response`
+    и закрывает запись. port=0 — свободный порт (для тестов).
+    """
+
     class Handler(socketserver.BaseRequestHandler):
-        def handle(self):
+        """Обработчик одного TCP-подключения."""
+
+        def handle(self) -> None:
+            """Отправляет ответ и дочитывает вход клиента до EOF."""
             try:
                 self.request.sendall(worker.tcp_response().encode("utf-8"))
                 self.request.shutdown(socket.SHUT_WR)
@@ -265,7 +332,12 @@ def make_tcp_server(
 
 
 def run(worker: Worker, stop: threading.Event, listen_port: int = 0) -> None:
-    """Основной цикл: старт, подписка, TCP-сервер, heartbeat до stop, затем остановка."""
+    """Основной цикл worker'а до установки stop.
+
+    Старт, поток подписки на команды, TCP-сервер (если listen_port > 0),
+    heartbeat каждые heartbeat_sec; в конце — остановка сервера и
+    :meth:`Worker.shutdown`.
+    """
     worker.start()
     threading.Thread(
         target=worker.listen_commands,
@@ -293,6 +365,10 @@ def run(worker: Worker, stop: threading.Event, listen_port: int = 0) -> None:
 
 
 def _listen_port(env: Mapping[str, str]) -> int:
+    """Возвращает LISTEN_PORT из env (0, если не задан).
+
+    Бросает ValueError для нецелого значения или вне 0..65535.
+    """
     raw = (env.get("LISTEN_PORT") or "").strip()
     if not raw:
         return 0
@@ -309,8 +385,14 @@ def _listen_port(env: Mapping[str, str]) -> int:
 
 def worker_from_env(
     env: Mapping[str, str] | None = None,
-    redis_factory: Callable = common.connect_redis,
-):
+    redis_factory: Callable[[Config], common.RedisLike] = (
+        common.connect_redis
+    ),
+) -> tuple[Worker, int]:
+    """Создаёт Worker по окружению; возвращает (worker, порт TCP).
+
+    Имя по умолчанию — hostname, pod и node по умолчанию — "-".
+    """
     if env is None:
         env = os.environ
     cfg = Config.from_env(env)
@@ -322,6 +404,7 @@ def worker_from_env(
 
 
 def main() -> int:
+    """Точка входа процесса worker'а; возвращает код выхода."""
     common.setup_logging("rt_demo.worker")
     worker, port = worker_from_env()
     log.info(
@@ -334,11 +417,13 @@ def main() -> int:
     )
     stop = threading.Event()
 
-    def _on_signal(signum, _frame):
-        # Обработчик выполняется в главном потоке, который может держать внутренний
-        # Lock Event'а (внутри stop.wait). Прямой stop.set() или logging здесь
-        # могут взять тот же нереентерабельный Lock -> самоблокировка. Поэтому
-        # set() выполняет отдельный поток; главный поток отпустит Lock в wait().
+    def _on_signal(signum: int, _frame: FrameType | None) -> None:
+        """Обрабатывает SIGTERM/SIGINT: просит основной цикл остановиться."""
+        # Обработчик выполняется в главном потоке, который может держать
+        # внутренний Lock Event'а (внутри stop.wait). Прямой stop.set() или
+        # logging здесь могут взять тот же нереентерабельный Lock ->
+        # самоблокировка. Поэтому set() выполняет отдельный поток; главный
+        # поток отпустит Lock в wait().
         threading.Thread(
             target=stop.set, name=f"signal-{signum}", daemon=True
         ).start()

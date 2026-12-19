@@ -1,34 +1,59 @@
 """HTML-дашборд launcher'а: чистая функция status -> html (stdlib).
 
-Все динамические значения экранируются через html.escape. Действия выполняются
-через fetch() к API launcher'а. Страница перезагружается JS-таймером каждые 3 с,
-кроме моментов, когда фокус в поле ввода или идёт запрос; без JS — <noscript> meta refresh.
+Содержимое модуля:
+
+* :func:`render` — HTML-страница по словарю статуса launcher'а
+  (результат ``Launcher.status()``);
+* ``_pods``, ``_events``, ``_shared`` — таблицы pod'ов, событий шины и
+  файлов общей папки;
+* :func:`esc`, ``_ts``, ``_table`` — экранирование, время, таблица;
+* ``_SCRIPT``, ``_STYLE`` — встроенные JavaScript и CSS страницы.
+
+Все динамические значения экранируются через html.escape. Действия
+выполняются через fetch() к API launcher'а. Страница перезагружается
+JS-таймером каждые 3 с, кроме моментов, когда фокус в поле ввода или идёт
+запрос; без JS — <noscript> meta refresh.
 """
 
 import datetime
 import html
 import json
+from collections.abc import Sequence
+from typing import Any
 
 REFRESH_SEC = 3
 
 
-def esc(value) -> str:
+def esc(value: object) -> str:
+    """Экранирует значение для HTML (None -> пустая строка)."""
     return html.escape("" if value is None else str(value), quote=True)
 
 
-def _ts(value) -> str:
+def _ts(value: Any) -> str:
+    """Форматирует unix-время как ЧЧ:ММ:СС (локальное время).
+
+    Нечисловое значение возвращается экранированным как есть.
+    """
     try:
-        return datetime.datetime.fromtimestamp(float(value)).strftime(
-            "%H:%M:%S"
-        )
+        # float() принимает и числа, и строки; ошибки перехватываются ниже.
+        ts = float(value)
+        return datetime.datetime.fromtimestamp(ts).strftime("%H:%M:%S")
     except (TypeError, ValueError, OverflowError, OSError):
         return esc(value)
 
 
-def _table(headers, rows) -> str:
+def _table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """Строит HTML-таблицу.
+
+    Заголовки экранируются здесь, а ячейки rows должны быть уже
+    экранированы (в них бывает разметка, например кнопки).
+    """
     head = "".join(f"<th>{esc(h)}</th>" for h in headers)
     if not rows:
-        return f'<table><tr>{head}</tr><tr><td colspan="{len(headers)}">нет данных</td></tr></table>'
+        return (
+            f"<table><tr>{head}</tr>"
+            f'<tr><td colspan="{len(headers)}">нет данных</td></tr></table>'
+        )
     body = "".join(
         "<tr>" + "".join(f"<td>{cell}</td>" for cell in r) + "</tr>"
         for r in rows
@@ -36,12 +61,16 @@ def _table(headers, rows) -> str:
     return f"<table><tr>{head}</tr>{body}</table>"
 
 
-def _pods(status) -> str:
-    rows = []
+def _pods(status: dict[str, Any]) -> str:
+    """Таблица pod'ов с кнопкой удаления (кроме pod'а launcher'а)."""
+    rows: list[list[str]] = []
     for p in status.get("pods") or []:
         name = esc(p.get("name"))
+        # Имя передаётся через data-атрибут, а не в текст JS: так
+        # экранирования HTML достаточно и нет инъекции в скрипт.
         btn = (
-            f'<button data-pod="{name}" onclick="delPod(this.dataset.pod)">удалить</button>'
+            f'<button data-pod="{name}" '
+            'onclick="delPod(this.dataset.pod)">удалить</button>'
             if p.get("role") != "launcher"
             else ""
         )
@@ -58,8 +87,9 @@ def _pods(status) -> str:
     return _table(["Pod", "Узел", "Фаза", "Рестарты", "Роль", ""], rows)
 
 
-def _events(status) -> str:
-    rows = []
+def _events(status: dict[str, Any]) -> str:
+    """Таблица последних событий шины; лишние поля — JSON в «Прочее»."""
+    rows: list[list[str]] = []
     for ev in status.get("events") or []:
         extra = {
             k: v
@@ -79,7 +109,8 @@ def _events(status) -> str:
     return _table(["Время", "Тип", "Worker", "Pod", "Узел", "Прочее"], rows)
 
 
-def _shared(status) -> str:
+def _shared(status: dict[str, Any]) -> str:
+    """Список файлов общей папки с пометками о сокращении и ошибке."""
     sh = status.get("shared") or {}
     rows = [
         [
@@ -111,7 +142,10 @@ setInterval(function () { if (!busy()) location.reload(); }, REFRESH_MS);
 async function call(method, url, body) {
   inFlight++;
   try {
-    const opts = {method: method, headers: {'Content-Type': 'application/json'}};
+    const opts = {
+      method: method,
+      headers: {'Content-Type': 'application/json'},
+    };
     if (body !== undefined) opts.body = JSON.stringify(body);
     const r = await fetch(url, opts);
     const t = await r.text();
@@ -133,7 +167,8 @@ function scale() {
 function broadcast(cmd) { call('POST', '/api/bus/broadcast', {cmd: cmd}); }
 function bootstrap() { call('POST', '/api/bootstrap'); }
 function teardown() {
-  if (confirm('Удалить все объекты rt-demo, кроме launcher?')) call('POST', '/api/teardown');
+  if (confirm('Удалить все объекты rt-demo, кроме launcher?'))
+    call('POST', '/api/teardown');
 }
 """
 
@@ -146,7 +181,8 @@ section{margin-bottom:1.5em}button{margin-right:4px}
 """
 
 
-def render(status: dict) -> str:
+def render(status: dict[str, Any]) -> str:
+    """Возвращает HTML-страницу дашборда по словарю статуса launcher'а."""
     boot = status.get("bootstrap") or {}
     bus = status.get("bus") or ""
     bus_cls = "ok" if bus == "ok" else "err"
@@ -181,7 +217,8 @@ Bootstrap: <b>{esc(boot.get("phase"))}</b>
 <section>
 <h2>Управление</h2>
 <button onclick="bootstrap()">Bootstrap</button>
-<label>Worker'ов: <input id="count" type="number" min="0" value="{esc(len(deps))}"></label>
+<label>Worker'ов:
+<input id="count" type="number" min="0" value="{esc(len(deps))}"></label>
 <button onclick="scale()">Масштабировать</button>
 <button onclick="broadcast('ping')">Разослать ping</button>
 <button onclick="broadcast('touch')">Разослать touch</button>
@@ -193,7 +230,8 @@ Bootstrap: <b>{esc(boot.get("phase"))}</b>
 {_pods(status)}
 </section>
 <section>
-<h2>Живые worker'ы по heartbeat: {esc(len(alive))} из {esc(len(deps))} Deployment'ов</h2>
+<h2>Живые worker'ы по heartbeat:
+{esc(len(alive))} из {esc(len(deps))} Deployment'ов</h2>
 <p>{esc(", ".join(alive)) or "нет"}</p>
 </section>
 <section>

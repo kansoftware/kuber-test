@@ -1,8 +1,15 @@
 """Job bus-initializer: подготовка Redis-шины и общей папки.
 
-1. PING до успеха (таймаут 120 с; по таймауту — выход 1, Job перезапустит);
-2. удалить ключи rt:*, SET rt:bus:ready 1, PUBLISH rt:events {"type":"bus-ready"};
-3. создать <shared>/workers/ и <shared>/events.log, дописать строку "bus initialized".
+Порядок работы (:func:`main`):
+
+1. PING до успеха (:func:`wait_for_bus`; таймаут 120 с, по таймауту —
+   выход с кодом 1, и Job перезапустит pod);
+2. удалить ключи rt:*, SET rt:bus:ready 1, PUBLISH rt:events
+   ``{"type": "bus-ready"}`` (:func:`reset_bus`);
+3. создать <shared>/workers/ и <shared>/events.log, дописать строку
+   "bus initialized" (:func:`prepare_shared`).
+
+Запуск: ``python3 -m rt_demo.bus_init`` (контейнер Job bus-initializer).
 """
 
 import logging
@@ -11,6 +18,7 @@ import signal
 import sys
 import time
 from collections.abc import Callable, Mapping
+from types import FrameType
 
 from rt_demo import common
 from rt_demo.config import Config
@@ -22,13 +30,17 @@ PING_INTERVAL_SEC = 2
 
 
 def wait_for_bus(
-    r,
+    r: common.RedisLike,
     timeout: float = PING_TIMEOUT_SEC,
     interval: float = PING_INTERVAL_SEC,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> None:
-    """Повторяет PING до успеха; по истечении timeout бросает TimeoutError."""
+    """Повторяет PING с паузой interval до успешного ответа Redis.
+
+    По истечении timeout секунд бросает TimeoutError. sleep и clock
+    подменяются в тестах, чтобы не ждать реального времени.
+    """
     deadline = clock() + timeout
     attempt = 0
     while True:
@@ -37,17 +49,24 @@ def wait_for_bus(
             if r.ping():
                 log.info("redis отвечает на PING (попытка %d)", attempt)
                 return
-        except Exception as exc:  # noqa: BLE001 — любая ошибка соединения
+        except Exception as exc:  # любая ошибка соединения — повторяем
             log.info("redis недоступен (попытка %d): %s", attempt, exc)
         if clock() >= deadline:
             raise TimeoutError(f"redis не ответил на PING за {timeout} с")
         sleep(interval)
 
 
-def reset_bus(r, pod: str | None = None, node: str | None = None) -> int:
-    """Удаляет rt:*, ставит флаг готовности, публикует bus-ready. Возвращает число удалённых ключей."""
+def reset_bus(
+    r: common.RedisLike, pod: str | None = None, node: str | None = None
+) -> int:
+    """Очищает шину и объявляет её готовой.
+
+    Удаляет ключи rt:*, ставит флаг rt:bus:ready и публикует событие
+    bus-ready (pod и node — откуда выполнена инициализация).
+    Возвращает число удалённых ключей.
+    """
     keys = list(r.scan_iter(match="rt:*"))
-    deleted = r.delete(*keys) if keys else 0
+    deleted = int(r.delete(*keys)) if keys else 0
     r.set(common.BUS_READY_KEY, "1")
     r.publish(
         common.EVENTS_CHANNEL,
@@ -61,6 +80,7 @@ def reset_bus(r, pod: str | None = None, node: str | None = None) -> int:
 
 
 def prepare_shared(shared_dir: str, pod: str = "-", node: str = "-") -> None:
+    """Создаёт каталог workers/ и дописывает "bus initialized" в events.log."""
     os.makedirs(os.path.join(shared_dir, "workers"), exist_ok=True)
     common.append_line(
         os.path.join(shared_dir, "events.log"),
@@ -73,10 +93,18 @@ def prepare_shared(shared_dir: str, pod: str = "-", node: str = "-") -> None:
 
 def main(
     env: Mapping[str, str] | None = None,
-    redis_factory: Callable = common.connect_redis,
+    redis_factory: Callable[[Config], common.RedisLike] = (
+        common.connect_redis
+    ),
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> int:
+    """Выполняет инициализацию шины; возвращает код выхода процесса.
+
+    env — окружение (по умолчанию os.environ), redis_factory создаёт
+    клиента по Config. Возвращает 0 при успехе и 1, если Redis не
+    ответил за PING_TIMEOUT_SEC.
+    """
     if env is None:
         env = os.environ
     cfg = Config.from_env(env)
@@ -102,10 +130,12 @@ def main(
     return 0
 
 
-def _on_sigterm(signum, _frame):
-    """PID 1 в pod'е Job: без обработчика SIGTERM игнорируется (ожидание grace period).
+def _on_sigterm(signum: int, _frame: FrameType | None) -> None:
+    """Завершает процесс с кодом 1 по SIGTERM.
 
-    Выходим с кодом 1 — работа не завершена, Job при необходимости перезапустит pod.
+    Процесс работает PID 1 в pod'е Job: без обработчика SIGTERM
+    игнорируется, и pod ждёт grace period. Код 1 — работа не завершена,
+    Job при необходимости перезапустит pod.
     """
     log.info("получен сигнал %d, bus-initializer прерван", signum)
     sys.exit(1)

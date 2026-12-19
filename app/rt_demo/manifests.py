@@ -1,10 +1,24 @@
 """Чистые функции, строящие манифесты Kubernetes в виде dict.
 
+Содержимое модуля:
+
+* константы меток (part-of, role), имён объектов и селекторов;
+* :func:`labels`, :func:`selector` — метки и селектор объекта;
+* :func:`redis_deployment`, :func:`redis_service` — Redis-шина;
+* :func:`bus_init_job` — Job bus-initializer;
+* :func:`worker_name`, :func:`has_port`, :func:`worker_port`,
+  :func:`worker_deployment`, :func:`worker_service` — worker'ы.
+
 Модуль не импортирует kubernetes: результат передаётся в API-клиент
 (launcher) или сериализуется в JSON/YAML.
 """
 
-from .config import Config
+from typing import Any
+
+from rt_demo.config import Config
+
+# Манифест Kubernetes или его фрагмент: произвольный JSON-объект.
+Manifest = dict[str, Any]
 
 PART_OF_KEY = "app.kubernetes.io/part-of"
 PART_OF_VALUE = "rt-demo"
@@ -28,16 +42,18 @@ WORKER_SELECTOR = f"{PART_OF_KEY}={PART_OF_VALUE},{ROLE_KEY}={ROLE_WORKER}"
 WORKER_TOLERATION_SECONDS = 10
 
 
-def labels(name: str, role: str) -> dict:
+def labels(name: str, role: str) -> dict[str, str]:
     """Метки объекта и шаблона pod'а: app=<name>, part-of, role."""
     return {"app": name, PART_OF_KEY: PART_OF_VALUE, ROLE_KEY: role}
 
 
-def selector(name: str) -> dict:
+def selector(name: str) -> dict[str, str]:
+    """Возвращает селектор pod'ов объекта name: ``{"app": name}``."""
     return {"app": name}
 
 
-def _metadata(cfg: Config, name: str, role: str) -> dict:
+def _metadata(cfg: Config, name: str, role: str) -> Manifest:
+    """Возвращает metadata объекта: имя, namespace и метки."""
     return {
         "name": name,
         "namespace": cfg.namespace,
@@ -45,7 +61,10 @@ def _metadata(cfg: Config, name: str, role: str) -> dict:
     }
 
 
-def _deployment(cfg: Config, name: str, role: str, pod_spec: dict) -> dict:
+def _deployment(
+    cfg: Config, name: str, role: str, pod_spec: Manifest
+) -> Manifest:
+    """Возвращает Deployment на 1 реплику с шаблоном pod'а pod_spec."""
     return {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -61,18 +80,21 @@ def _deployment(cfg: Config, name: str, role: str, pod_spec: dict) -> dict:
     }
 
 
-def _shared_volume(cfg: Config) -> dict:
+def _shared_volume(cfg: Config) -> Manifest:
+    """Возвращает том общей папки (PVC cfg.pvc_name)."""
     return {
         "name": SHARED_VOLUME,
         "persistentVolumeClaim": {"claimName": cfg.pvc_name},
     }
 
 
-def _shared_mount(cfg: Config) -> dict:
+def _shared_mount(cfg: Config) -> Manifest:
+    """Возвращает монтирование общей папки в cfg.shared_dir."""
     return {"name": SHARED_VOLUME, "mountPath": cfg.shared_dir}
 
 
-def _bus_env(cfg: Config) -> list:
+def _bus_env(cfg: Config) -> list[Manifest]:
+    """Возвращает переменные окружения для подключения к шине."""
     return [
         {"name": "REDIS_HOST", "value": cfg.redis_host},
         {"name": "REDIS_PORT", "value": str(cfg.redis_port)},
@@ -80,7 +102,8 @@ def _bus_env(cfg: Config) -> list:
     ]
 
 
-def _downward_env() -> list:
+def _downward_env() -> list[Manifest]:
+    """Возвращает POD_NAME и NODE_NAME из downward API."""
     return [
         {
             "name": "POD_NAME",
@@ -96,7 +119,11 @@ def _downward_env() -> list:
 # --- Redis-шина ---------------------------------------------------------
 
 
-def redis_deployment(cfg: Config) -> dict:
+def redis_deployment(cfg: Config) -> Manifest:
+    """Возвращает Deployment Redis-шины (без сохранения на диск).
+
+    Если порт не 6379, readinessProbe вызывает redis-cli с -p.
+    """
     port = cfg.redis_port
     probe = ["redis-cli", "ping"]
     if port != 6379:
@@ -128,7 +155,8 @@ def redis_deployment(cfg: Config) -> dict:
     return _deployment(cfg, REDIS_NAME, ROLE_BUS, {"containers": [c]})
 
 
-def redis_service(cfg: Config) -> dict:
+def redis_service(cfg: Config) -> Manifest:
+    """Возвращает Service ClusterIP Redis-шины."""
     return {
         "apiVersion": "v1",
         "kind": "Service",
@@ -151,7 +179,8 @@ def redis_service(cfg: Config) -> dict:
 # --- Job инициализации шины ----------------------------------------------
 
 
-def bus_init_job(cfg: Config) -> dict:
+def bus_init_job(cfg: Config) -> Manifest:
+    """Возвращает Job bus-initializer (restartPolicy OnFailure)."""
     c = {
         "name": "bus-init",
         "image": cfg.image,
@@ -182,12 +211,17 @@ def bus_init_job(cfg: Config) -> dict:
 
 
 def worker_name(i: int) -> str:
+    """Возвращает имя worker'а i вида rt-worker-001.
+
+    Бросает ValueError, если i < 1.
+    """
     if i < 1:
         raise ValueError(f"номер worker'а должен быть >= 1, получено {i}")
     return f"rt-worker-{i:03d}"
 
 
 def has_port(cfg: Config, i: int) -> bool:
+    """Возвращает True, если worker i получает TCP-порт и Service."""
     return 1 <= i <= cfg.port_workers
 
 
@@ -196,7 +230,13 @@ def worker_port(cfg: Config, i: int) -> int:
     return cfg.base_port + i if has_port(cfg, i) else 0
 
 
-def worker_deployment(cfg: Config, i: int) -> dict:
+def worker_deployment(cfg: Config, i: int) -> Manifest:
+    """Возвращает Deployment worker'а i.
+
+    Pod'ы терпят not-ready/unreachable узла WORKER_TOLERATION_SECONDS,
+    чтобы быстрее переезжать на живой узел. Порт контейнера
+    объявляется, только если worker'у положен порт.
+    """
     name = worker_name(i)
     port = worker_port(cfg, i)
     c = {
@@ -239,7 +279,7 @@ def worker_deployment(cfg: Config, i: int) -> dict:
     return _deployment(cfg, name, ROLE_WORKER, pod_spec)
 
 
-def worker_service(cfg: Config, i: int) -> dict | None:
+def worker_service(cfg: Config, i: int) -> Manifest | None:
     """Service NodePort для первых PORT_WORKERS worker'ов, иначе None."""
     if not has_port(cfg, i):
         return None

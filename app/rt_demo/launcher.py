@@ -4,13 +4,33 @@
 * масштабирование, удаление pod'ов/worker'ов, рассылка команд, teardown;
 * HTTP API и HTML-дашборд (Flask) на :8080.
 
-kubernetes, redis и flask импортируются лениво (Ruling R1): модуль импортируется
-на хосте без этих пакетов. Вся работа с Kubernetes API сосредоточена в K8sOps;
-бизнес-логика (Launcher) получает k8s/redis через параметры и тестируется с фейками.
+Содержимое модуля:
+
+* исключения :class:`K8sApiError`, :class:`BadRequestError`,
+  :class:`NotFoundError`, :class:`ConflictError`, :class:`CancelledError`
+  и их HTTP-коды (``ERROR_STATUS``, :func:`http_status`);
+* чистые функции: :func:`parse_worker_index`, :func:`plan_scale`,
+  :func:`batches`, :func:`validate_count`, :func:`pod_summary`,
+  :func:`list_shared`;
+* :class:`K8sClient` — протокол операций с Kubernetes API, нужных
+  launcher'у; :class:`K8sOps` — его реализация поверх
+  kubernetes.client, :func:`make_k8s` — создание in-cluster;
+* :class:`EventBuffer` и :func:`run_subscriber` — последние события
+  канала rt:events;
+* :class:`Launcher` — бизнес-логика (bootstrap, scale, удаление,
+  broadcast, teardown, статус);
+* :func:`create_app` — Flask-приложение (HTTP API и дашборд);
+  :func:`main` — точка входа процесса.
+
+kubernetes, redis и flask импортируются лениво (Ruling R1): модуль
+импортируется на хосте без этих пакетов. Вся работа с Kubernetes API
+сосредоточена в K8sOps; бизнес-логика (Launcher) получает k8s/redis через
+параметры и тестируется с фейками.
 """
 
 import collections
 import copy
+import functools
 import json
 import logging
 import os
@@ -19,13 +39,22 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
+from types import FrameType
+from typing import Any, Protocol, TypeVar
 
 from rt_demo import common
 from rt_demo import manifests as m
 from rt_demo.config import Config
 
 log = logging.getLogger("rt_demo.launcher")
+
+# Объект Kubernetes API, событие шины или ответ HTTP API: JSON-объект.
+JsonDict = dict[str, Any]
+# Фабрика клиента Redis без аргументов (настройки уже известны).
+RedisFactory = Callable[[], common.RedisLike]
+_T = TypeVar("_T")
+_View = TypeVar("_View", bound=Callable[..., Any])
 
 HTTP_PORT = 8080
 MAX_WORKERS = 200
@@ -50,7 +79,8 @@ POD_SELECTOR = f"{m.PART_OF_KEY}={m.PART_OF_VALUE}"
 class K8sApiError(Exception):
     """Ошибка Kubernetes API, не зависящая от пакета kubernetes."""
 
-    def __init__(self, status: int, reason: str = ""):
+    def __init__(self, status: int, reason: str = "") -> None:
+        """Создаёт ошибку с HTTP-статусом status и причиной reason."""
         super().__init__(f"{status} {reason}".strip())
         self.status = status
         self.reason = reason
@@ -72,10 +102,11 @@ class CancelledError(RuntimeError):
     """Bootstrap прерван (teardown)."""
 
 
-# --- чистые функции ------------------------------------------------------------
+# --- чистые функции -------------------------------------------------------
 
 
 def parse_worker_index(name: str) -> int | None:
+    """Возвращает номер worker'а из имени rt-worker-NNN или None."""
     mt = WORKER_NAME_RE.match(name or "")
     if not mt:
         return None
@@ -88,10 +119,10 @@ def plan_scale(
 ) -> tuple[list[int], list[str]]:
     """Что создать и что удалить, чтобы worker'ов стало ровно 1..count.
 
-    Возвращает (номера для создания по возрастанию, имена для удаления — с конца).
-    Имена, не похожие на rt-worker-NNN, игнорируются.
+    Возвращает (номера для создания по возрастанию, имена для удаления —
+    с конца). Имена, не похожие на rt-worker-NNN, игнорируются.
     """
-    by_index = {}
+    by_index: dict[int, str] = {}
     for name in existing:
         i = parse_worker_index(name)
         if i is not None:
@@ -103,13 +134,19 @@ def plan_scale(
     return to_create, to_delete
 
 
-def batches(items: Sequence, size: int) -> list[list]:
+def batches(items: Iterable[_T], size: int) -> list[list[_T]]:
+    """Делит items на пачки по size элементов (size < 1 считается 1)."""
     size = max(1, int(size))
-    items = list(items)
-    return [items[k : k + size] for k in range(0, len(items), size)]
+    seq = list(items)
+    return [seq[k : k + size] for k in range(0, len(seq), size)]
 
 
-def validate_count(value, maximum: int = MAX_WORKERS) -> int:
+def validate_count(value: Any, maximum: int = MAX_WORKERS) -> int:
+    """Проверяет число worker'ов из запроса и возвращает его как int.
+
+    Допускаются int и строка из цифр; bool, прочие типы и значения вне
+    0..maximum дают BadRequestError.
+    """
     if isinstance(value, bool):
         raise BadRequestError("count должен быть целым числом")
     if isinstance(value, str) and value.strip().isdigit():
@@ -121,15 +158,23 @@ def validate_count(value, maximum: int = MAX_WORKERS) -> int:
     return value
 
 
-def _meta(obj: dict) -> dict:
-    return (obj or {}).get("metadata") or {}
+def _meta(obj: JsonDict | None) -> JsonDict:
+    """Возвращает metadata объекта Kubernetes (пустой dict, если нет)."""
+    meta: JsonDict = (obj or {}).get("metadata") or {}
+    return meta
 
 
-def _name(obj: dict) -> str:
-    return _meta(obj).get("name", "")
+def _name(obj: JsonDict) -> str:
+    """Возвращает metadata.name объекта Kubernetes ("" если нет)."""
+    return str(_meta(obj).get("name", ""))
 
 
-def pod_summary(pod: dict) -> dict:
+def pod_summary(pod: JsonDict) -> JsonDict:
+    """Краткие сведения о pod'е для дашборда.
+
+    Возвращает name, node, phase (Terminating, если pod удаляется),
+    restarts (сумма по контейнерам) и role (метка rt-demo/role).
+    """
     meta = _meta(pod)
     spec = pod.get("spec") or {}
     status = pod.get("status") or {}
@@ -149,9 +194,21 @@ def pod_summary(pod: dict) -> dict:
     }
 
 
-def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> dict:
-    """Файлы base и base/workers: [{"path","size","mtime","dir"}], не больше cap на каталог."""
-    result = {"dir": base, "files": [], "truncated": False, "error": None}
+def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> JsonDict:
+    """Возвращает список файлов общей папки для дашборда.
+
+    Перечисляются base и base/workers, не больше cap имён на каталог.
+    Результат: ``{"dir", "files": [{"path", "size", "mtime", "dir"}],
+    "truncated", "error"}``; отсутствующий каталог пропускается, прочие
+    ошибки чтения попадают в "error".
+    """
+    files: list[JsonDict] = []
+    result: JsonDict = {
+        "dir": base,
+        "files": files,
+        "truncated": False,
+        "error": None,
+    }
     for sub in ("", "workers"):
         path = os.path.join(base, sub) if sub else base
         try:
@@ -171,7 +228,7 @@ def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> dict:
             except OSError:
                 continue
             is_dir = os.path.isdir(full)
-            result["files"].append(
+            files.append(
                 {
                     "path": os.path.join(sub, n) if sub else n,
                     "size": 0 if is_dir else st.st_size,
@@ -182,7 +239,7 @@ def list_shared(base: str, cap: int = SHARED_LIST_CAP) -> dict:
     return result
 
 
-# --- адаптер Kubernetes API -------------------------------------------------------
+# --- адаптер Kubernetes API -----------------------------------------------
 
 _KINDS = {
     # kind -> (группа API, суффикс методов *_namespaced_<suffix>)
@@ -193,6 +250,33 @@ _KINDS = {
 }
 
 
+class K8sClient(Protocol):
+    """Операции с объектами Kubernetes в namespace демо.
+
+    Реализации: :class:`K8sOps` (настоящий API) и фейк в тестах.
+    Объекты передаются и возвращаются как JSON-dict; ошибки API —
+    :class:`K8sApiError`.
+    """
+
+    def create(self, body: JsonDict) -> JsonDict:
+        """Создаёт объект body (409 — уже существует)."""
+
+    def replace(self, body: JsonDict) -> JsonDict:
+        """Заменяет существующий объект body."""
+
+    def patch(self, body: JsonDict) -> JsonDict:
+        """Применяет body как patch к существующему объекту."""
+
+    def get(self, kind: str, name: str) -> JsonDict | None:
+        """Возвращает объект или None, если его нет."""
+
+    def delete(self, kind: str, name: str) -> bool:
+        """Удаляет объект; False, если его не было."""
+
+    def list(self, kind: str, selector: str | None = None) -> list[JsonDict]:
+        """Возвращает объекты kind, подходящие под label selector."""
+
+
 class K8sOps:
     """Тонкий адаптер над kubernetes.client.
 
@@ -201,14 +285,27 @@ class K8sOps:
     ApiException превращается в K8sApiError.
     """
 
-    def __init__(self, apis: dict, namespace: str, api_exception=Exception):
-        self.apis = (
-            apis  # {"apps": AppsV1Api, "core": CoreV1Api, "batch": BatchV1Api}
-        )
+    def __init__(
+        self,
+        apis: dict[str, Any],
+        namespace: str,
+        api_exception: type[BaseException] = Exception,
+    ) -> None:
+        """Создаёт адаптер.
+
+        apis — клиенты групп API: {"apps": AppsV1Api, "core": CoreV1Api,
+        "batch": BatchV1Api}; api_exception — класс ошибки клиента
+        (kubernetes.client.rest.ApiException), превращаемый в K8sApiError.
+        """
+        self.apis = apis
         self.namespace = namespace
         self.api_exception = api_exception
 
-    def _call(self, verb: str, kind: str, *args, **kwargs):
+    def _call(self, verb: str, kind: str, *args: Any, **kwargs: Any) -> Any:
+        """Вызывает метод <verb>_namespaced_<kind> клиента API.
+
+        Возвращает сырой ответ (без десериализации).
+        """
         group, suffix = _KINDS[kind]
         fn = getattr(self.apis[group], f"{verb}_namespaced_{suffix}")
         kwargs["_preload_content"] = False
@@ -221,20 +318,29 @@ class K8sOps:
             ) from None
 
     @staticmethod
-    def _json(resp) -> dict:
+    def _json(resp: Any) -> JsonDict:
+        """Разбирает тело ответа API (bytes/str/dict) в dict."""
         data = getattr(resp, "data", resp)
         if isinstance(data, (bytes, bytearray)):
             data = data.decode("utf-8")
+        result: JsonDict
         if isinstance(data, str):
-            return json.loads(data) if data.strip() else {}
-        return data or {}
+            result = json.loads(data) if data.strip() else {}
+        else:
+            result = data or {}
+        return result
 
-    def create(self, body: dict) -> dict:
+    def create(self, body: JsonDict) -> JsonDict:
+        """Создаёт объект body в namespace."""
         return self._json(
             self._call("create", body["kind"], self.namespace, body)
         )
 
-    def replace(self, body: dict) -> dict:
+    def replace(self, body: JsonDict) -> JsonDict:
+        """Заменяет объект body, подставив текущий resourceVersion.
+
+        Бросает K8sApiError(404), если объекта нет.
+        """
         kind, name = body["kind"], body["metadata"]["name"]
         body = copy.deepcopy(body)
         current = self.get(kind, name)
@@ -247,13 +353,15 @@ class K8sOps:
             self._call("replace", kind, name, self.namespace, body)
         )
 
-    def patch(self, body: dict) -> dict:
+    def patch(self, body: JsonDict) -> JsonDict:
+        """Применяет body как patch к объекту с тем же kind и именем."""
         kind, name = body["kind"], body["metadata"]["name"]
         return self._json(
             self._call("patch", kind, name, self.namespace, body)
         )
 
-    def get(self, kind: str, name: str) -> dict | None:
+    def get(self, kind: str, name: str) -> JsonDict | None:
+        """Возвращает объект kind/name или None при 404."""
         try:
             return self._json(self._call("read", kind, name, self.namespace))
         except K8sApiError as exc:
@@ -262,6 +370,7 @@ class K8sOps:
             raise
 
     def delete(self, kind: str, name: str) -> bool:
+        """Удаляет объект (Background propagation); False при 404."""
         try:
             self._call(
                 "delete",
@@ -276,7 +385,8 @@ class K8sOps:
             raise
         return True
 
-    def list(self, kind: str, selector: str | None = None) -> list[dict]:
+    def list(self, kind: str, selector: str | None = None) -> list[JsonDict]:
+        """Возвращает объекты kind в namespace по label selector."""
         kwargs = {"label_selector": selector} if selector else {}
         return list(
             self._json(self._call("list", kind, self.namespace, **kwargs)).get(
@@ -288,9 +398,10 @@ class K8sOps:
 
 def make_k8s(cfg: Config) -> K8sOps:
     """K8sOps на in-cluster конфигурации (ленивый импорт kubernetes)."""
-    from kubernetes import client  # noqa: WPS433 — Ruling R1
+    # Ленивый импорт (Ruling R1): модуль импортируется и без kubernetes.
+    from kubernetes import client
     from kubernetes import config as kconfig
-    from kubernetes.client.rest import ApiException  # noqa: WPS433
+    from kubernetes.client.rest import ApiException
 
     kconfig.load_incluster_config()
     api = client.ApiClient()
@@ -302,19 +413,28 @@ def make_k8s(cfg: Config) -> K8sOps:
     return K8sOps(apis, cfg.namespace, ApiException)
 
 
-# --- события шины -------------------------------------------------------------------
+# --- события шины ---------------------------------------------------------
 
 
 class EventBuffer:
     """Кольцевой буфер последних событий rt:events (потокобезопасный)."""
 
-    def __init__(self, maxlen: int = EVENTS_MAXLEN):
-        self._items = collections.deque(maxlen=maxlen)
+    def __init__(self, maxlen: int = EVENTS_MAXLEN) -> None:
+        """Создаёт буфер на maxlen последних событий."""
+        self._items: collections.deque[JsonDict] = collections.deque(
+            maxlen=maxlen
+        )
         self._lock = threading.Lock()
 
-    def add(self, raw) -> dict:
+    def add(self, raw: Any) -> JsonDict:
+        """Добавляет событие и возвращает его в виде dict.
+
+        raw — JSON-объект (str/bytes); иное сохраняется как
+        ``{"type": "raw", "data": ...}``. Без "ts" ставится текущее время.
+        """
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
+        ev: JsonDict
         try:
             ev = json.loads(raw)
             if not isinstance(ev, dict):
@@ -326,20 +446,24 @@ class EventBuffer:
             self._items.append(ev)
         return ev
 
-    def recent(self) -> list[dict]:
-        """События, новые первыми."""
+    def recent(self) -> list[JsonDict]:
+        """Возвращает события, новые первыми."""
         with self._lock:
             return list(reversed(self._items))
 
 
 def run_subscriber(
-    redis_factory: Callable,
+    redis_factory: RedisFactory,
     events: EventBuffer,
     stop: threading.Event,
     backoff_initial: float = 1.0,
     backoff_max: float = 30.0,
 ) -> None:
-    """Подписка на rt:events до stop; при ошибках — переподключение с backoff."""
+    """Слушает rt:events и складывает события в events до установки stop.
+
+    При ошибках шины переподключается с экспоненциальной паузой от
+    backoff_initial до backoff_max секунд.
+    """
     backoff = backoff_initial
     while not stop.is_set():
         ps = None
@@ -352,7 +476,7 @@ def run_subscriber(
                 msg = ps.get_message(timeout=1.0)
                 if msg and msg.get("type") == "message":
                     events.add(msg.get("data"))
-        except Exception as exc:  # noqa: BLE001 — шина может быть недоступна
+        except Exception as exc:  # шина может быть недоступна
             log.warning(
                 "подписка на %s: %s; повтор через %.1f с",
                 common.EVENTS_CHANNEL,
@@ -365,25 +489,39 @@ def run_subscriber(
             if ps is not None:
                 try:
                     ps.close()
-                except Exception:  # noqa: BLE001
+                except Exception:  # закрытие при сбое шины — не важно
                     pass
 
 
-# --- бизнес-логика ----------------------------------------------------------------------
+# --- бизнес-логика --------------------------------------------------------
 
 
 class Launcher:
+    """Бизнес-логика launcher'а: bootstrap, масштабирование, teardown.
+
+    Kubernetes (k8s) и Redis (redis_factory) передаются снаружи, поэтому
+    класс тестируется с фейками. Методы потокобезопасны: scale, удаление
+    worker'ов и teardown сериализуются _scale_lock, состояние bootstrap
+    защищено _boot_lock.
+    """
+
     def __init__(
         self,
-        k8s,
+        k8s: K8sClient,
         cfg: Config,
-        redis_factory: Callable,
+        redis_factory: RedisFactory,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         events: EventBuffer | None = None,
         max_workers: int = MAX_WORKERS,
         poll_interval: float = POLL_INTERVAL,
-    ):
+    ) -> None:
+        """Создаёт launcher.
+
+        sleep и clock подменяются в тестах; events — буфер событий шины
+        (по умолчанию новый); max_workers — предел для scale;
+        poll_interval — шаг опроса при ожиданиях.
+        """
         self.k8s = k8s
         self.cfg = cfg
         self.redis_factory = redis_factory
@@ -392,15 +530,16 @@ class Launcher:
         self.events = events or EventBuffer()
         self.max_workers = max_workers
         self.poll_interval = poll_interval
-        self._redis = None
+        self._redis: common.RedisLike | None = None
         self._redis_lock = threading.Lock()
         self._scale_lock = threading.Lock()
         self._boot_lock = threading.Lock()
         # Флаг отмены текущего запуска bootstrap (None — bootstrap не идёт).
-        # У каждого запуска свой Event, поэтому teardown не влияет на scale и следующие запуски.
+        # У каждого запуска свой Event, поэтому teardown не влияет на scale
+        # и следующие запуски.
         self._boot_cancel: threading.Event | None = None
-        self._boot_thread = None
-        self._boot = {
+        self._boot_thread: threading.Thread | None = None
+        self._boot: JsonDict = {
             "phase": "idle",
             "running": False,
             "error": None,
@@ -410,15 +549,20 @@ class Launcher:
         }
 
     # --- redis
-    def redis(self):
+    def redis(self) -> common.RedisLike:
+        """Возвращает клиента Redis, создавая его при первом вызове."""
         with self._redis_lock:
             if self._redis is None:
                 self._redis = self.redis_factory()
             return self._redis
 
     # --- идемпотентное создание
-    def ensure(self, body: dict) -> str:
-        """create; при 409 — patch для Service, replace для остального."""
+    def ensure(self, body: JsonDict) -> str:
+        """Создаёт объект или обновляет существующий.
+
+        create; при 409 — patch для Service, replace для остального.
+        Возвращает "created", "patched" или "replaced".
+        """
         try:
             self.k8s.create(body)
             return "created"
@@ -433,7 +577,8 @@ class Launcher:
 
     # --- ожидания
     @staticmethod
-    def _check_cancel(cancel: threading.Event | None):
+    def _check_cancel(cancel: threading.Event | None) -> None:
+        """Бросает CancelledError, если флаг отмены установлен."""
         if cancel is not None and cancel.is_set():
             raise CancelledError("bootstrap прерван (teardown)")
 
@@ -444,6 +589,11 @@ class Launcher:
         done: Callable[[], bool],
         cancel: threading.Event | None = None,
     ) -> None:
+        """Опрашивает done() с шагом poll_interval до True.
+
+        Бросает TimeoutError через timeout секунд и CancelledError при
+        отмене; what — описание ожидания для сообщения об ошибке.
+        """
         deadline = self.clock() + timeout
         while True:
             self._check_cancel(cancel)
@@ -459,12 +609,15 @@ class Launcher:
         timeout: float = REDIS_READY_TIMEOUT,
         cancel: threading.Event | None = None,
     ) -> None:
-        def ready():
+        """Ждёт readyReplicas >= 1 у Deployment name."""
+
+        def ready() -> bool:
+            """Возвращает True, если у Deployment есть готовая реплика."""
             d = self.k8s.get("Deployment", name)
-            return (
-                bool(d)
-                and int((d.get("status") or {}).get("readyReplicas") or 0) >= 1
-            )
+            if not d:
+                return False
+            status = d.get("status") or {}
+            return int(status.get("readyReplicas") or 0) >= 1
 
         self._wait(f"готовность Deployment {name}", timeout, ready, cancel)
 
@@ -475,6 +628,7 @@ class Launcher:
         timeout: float = JOB_GONE_TIMEOUT,
         cancel: threading.Event | None = None,
     ) -> None:
+        """Ждёт, пока объект kind/name исчезнет из API."""
         self._wait(
             f"удаление {kind} {name}",
             timeout,
@@ -488,11 +642,18 @@ class Launcher:
         timeout: float = JOB_DONE_TIMEOUT,
         cancel: threading.Event | None = None,
     ) -> None:
-        """Ждёт succeeded>=1. Ошибка — по условию Failed=True (его ставит Job-контроллер
-        при исчерпании backoffLimit) или, на всякий случай, если failed > backoffLimit.
+        """Ждёт завершения Job name (succeeded >= 1).
+
+        Ошибка — по условию Failed=True (его ставит Job-контроллер при
+        исчерпании backoffLimit) или, на всякий случай, если
+        failed > backoffLimit.
         """
 
-        def done():
+        def done() -> bool:
+            """Проверяет Job: True — успех, False — ещё выполняется.
+
+            Бросает RuntimeError, если Job исчез или провален.
+            """
             job = self.k8s.get("Job", name)
             if not job:
                 raise RuntimeError(f"Job {name} исчез")
@@ -506,7 +667,8 @@ class Launcher:
             )
             if failed_cond or int(st.get("failed") or 0) > limit:
                 raise RuntimeError(
-                    f"Job {name} завершился ошибкой (failed={st.get('failed')})"
+                    f"Job {name} завершился ошибкой "
+                    f"(failed={st.get('failed')})"
                 )
             return False
 
@@ -514,13 +676,15 @@ class Launcher:
 
     # --- worker'ы
     def create_workers(
-        self, indices: Sequence[int], cancel: threading.Event | None = None
+        self, indices: Iterable[int], cancel: threading.Event | None = None
     ) -> list[str]:
-        """Создаёт (ensure) worker'ы пачками BATCH_SIZE с паузой BATCH_DELAY_SEC.
+        """Создаёт (ensure) worker'ы с номерами indices пачками.
 
+        Размер пачки — BATCH_SIZE, пауза между пачками — BATCH_DELAY_SEC.
         cancel передаёт только bootstrap; scale не отменяется.
+        Возвращает имена созданных worker'ов.
         """
-        created = []
+        created: list[str] = []
         for k, batch in enumerate(batches(indices, self.cfg.batch_size)):
             if k > 0:
                 self.sleep(self.cfg.batch_delay_sec)
@@ -538,13 +702,20 @@ class Launcher:
             )
         return created
 
-    def _delete_worker_objects(self, name: str) -> dict:
+    def _delete_worker_objects(self, name: str) -> dict[str, bool]:
+        """Удаляет Deployment и Service worker'а; что было удалено."""
         return {
             "deployment": self.k8s.delete("Deployment", name),
             "service": self.k8s.delete("Service", name),
         }
 
-    def scale(self, count) -> dict:
+    def scale(self, count: Any) -> JsonDict:
+        """Приводит число worker'ов к count (rt-worker-001..count).
+
+        Лишние worker'ы и осиротевшие Service удаляются, недостающие
+        создаются пачками. Возвращает {"count", "created", "deleted"}.
+        Бросает BadRequestError при некорректном count.
+        """
         count = validate_count(count, self.max_workers)
         with self._scale_lock:
             deps = [
@@ -569,7 +740,12 @@ class Launcher:
         )
         return {"count": count, "created": created, "deleted": to_delete}
 
-    def delete_worker(self, name: str) -> dict:
+    def delete_worker(self, name: str) -> JsonDict:
+        """Удаляет worker'а name (Deployment и Service).
+
+        BadRequestError — имя не rt-worker-NNN; NotFoundError — нечего
+        удалять.
+        """
         if parse_worker_index(name) is None:
             raise BadRequestError(f"недопустимое имя worker'а: {name!r}")
         with self._scale_lock:
@@ -578,7 +754,12 @@ class Launcher:
             raise NotFoundError(f"worker {name} не найден")
         return dict(res, name=name)
 
-    def delete_pod(self, name: str) -> dict:
+    def delete_pod(self, name: str) -> JsonDict:
+        """Удаляет pod name, если он относится к rt-demo.
+
+        BadRequestError — недопустимое имя или чужой pod;
+        NotFoundError — pod'а нет.
+        """
         if not name or len(name) > 253 or not K8S_NAME_RE.match(name):
             raise BadRequestError(f"недопустимое имя pod'а: {name!r}")
         pod = self.k8s.get("Pod", name)
@@ -592,7 +773,12 @@ class Launcher:
         log.info("удалён pod %s", name)
         return {"deleted": name}
 
-    def broadcast(self, cmd) -> dict:
+    def broadcast(self, cmd: Any) -> JsonDict:
+        """Публикует команду cmd (ping/touch) в rt:commands.
+
+        Возвращает {"cmd", "receivers"} — число подписчиков, получивших
+        команду. BadRequestError — неизвестная команда.
+        """
         if cmd not in BROADCAST_COMMANDS:
             raise BadRequestError(
                 f"cmd должен быть одним из {', '.join(BROADCAST_COMMANDS)}"
@@ -600,15 +786,19 @@ class Launcher:
         receivers = self.redis().publish(
             common.COMMANDS_CHANNEL, json.dumps({"cmd": cmd})
         )
-        return {"cmd": cmd, "receivers": receivers}
+        return {"cmd": cmd, "receivers": int(receivers)}
 
-    def teardown(self) -> dict:
-        """Удаляет Deployment'ы, Service'ы и Job'ы rt-demo, кроме launcher'а."""
+    def teardown(self) -> JsonDict:
+        """Удаляет Deployment'ы, Service'ы и Job'ы rt-demo, кроме launcher'а.
+
+        Идущий bootstrap отменяется. Возвращает {"deleted": {kind: имена}}.
+        """
         with self._boot_lock:
             cancel = self._boot_cancel
         if cancel is not None:
-            cancel.set()  # текущий bootstrap остановится на ближайшей проверке
-        deleted = {}
+            # текущий bootstrap остановится на ближайшей проверке
+            cancel.set()
+        deleted: dict[str, list[str]] = {}
         with self._scale_lock:
             for kind in ("Deployment", "Service", "Job"):
                 names = [
@@ -620,6 +810,7 @@ class Launcher:
 
     # --- bootstrap
     def _set_phase(self, phase: str) -> None:
+        """Записывает текущую фазу bootstrap в статус."""
         log.info("bootstrap: %s", phase)
         with self._boot_lock:
             self._boot["phase"] = phase
@@ -652,7 +843,7 @@ class Launcher:
                     range(1, self.cfg.total_workers + 1), cancel=cancel
                 )
             self._finish("done", None)
-        except Exception as exc:  # noqa: BLE001 — статус показывается в дашборде
+        except Exception as exc:  # статус показывается в дашборде
             log.error("bootstrap: ошибка: %s", exc)
             self._finish(
                 "cancelled" if isinstance(exc, CancelledError) else "error",
@@ -664,6 +855,7 @@ class Launcher:
                     self._boot_cancel = None
 
     def _finish(self, phase: str, error: str | None) -> None:
+        """Отмечает окончание bootstrap с итоговой фазой и ошибкой."""
         with self._boot_lock:
             self._boot.update(
                 phase=phase,
@@ -698,13 +890,19 @@ class Launcher:
         t.start()
         return True
 
-    def bootstrap_status(self) -> dict:
+    def bootstrap_status(self) -> JsonDict:
+        """Возвращает копию статуса bootstrap."""
         with self._boot_lock:
             return dict(self._boot)
 
     # --- статус
-    def status(self) -> dict:
-        out = {
+    def status(self) -> JsonDict:
+        """Собирает статус для API и дашборда.
+
+        Ошибки Kubernetes API и шины не пробрасываются, а попадают в поля
+        "k8s_error" и "bus".
+        """
+        out: JsonDict = {
             "namespace": self.cfg.namespace,
             "total_workers": self.cfg.total_workers,
             "bootstrap": self.bootstrap_status(),
@@ -719,13 +917,13 @@ class Launcher:
         try:
             out["pods"] = sorted(
                 (pod_summary(p) for p in self.k8s.list("Pod", POD_SELECTOR)),
-                key=lambda p: p["name"],
+                key=lambda p: str(p["name"]),
             )
             out["worker_deployments"] = sorted(
                 _name(d)
                 for d in self.k8s.list("Deployment", m.WORKER_SELECTOR)
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # дашборд работает и без API
             out["k8s_error"] = str(exc)
         try:
             prefix = common.hb_key("")
@@ -733,13 +931,13 @@ class Launcher:
                 k[len(prefix) :]
                 for k in self.redis().scan_iter(match=prefix + "*")
             )
-        except Exception as exc:  # noqa: BLE001
+        except Exception as exc:  # дашборд работает и без шины
             out["bus"] = f"down: {exc}"
         return out
 
 
 # HTTP-статусы для ошибок бизнес-логики (проверяются без Flask).
-ERROR_STATUS = {
+ERROR_STATUS: dict[type[Exception], int] = {
     BadRequestError: 400,
     NotFoundError: 404,
     ConflictError: 409,
@@ -749,6 +947,7 @@ ERROR_STATUS = {
 
 
 def http_status(exc: BaseException) -> int:
+    """Возвращает HTTP-статус для исключения (500 для неизвестных)."""
     for cls, code in ERROR_STATUS.items():
         if isinstance(exc, cls):
             return code
@@ -756,97 +955,133 @@ def http_status(exc: BaseException) -> int:
 
 
 def error_message(exc: BaseException) -> str:
+    """Возвращает текст ошибки для ответа API."""
     return (
         f"Kubernetes API: {exc}" if isinstance(exc, K8sApiError) else str(exc)
     )
 
 
-# --- Flask ------------------------------------------------------------------------------------
+# --- Flask ----------------------------------------------------------------
 
 
-def create_app(launcher: Launcher):
-    from flask import Flask, Response, jsonify, request  # noqa: WPS433 — Ruling R1
+def _typed_route(decorator: Any) -> Callable[[_View], _View]:
+    """Придаёт тип декоратору маршрута Flask.
+
+    flask импортируется лениво и без заглушек типов, поэтому
+    ``app.get(...)`` имеет тип Any, и mypy (strict) считает
+    декорированную функцию нетипизированной. Декоратор Flask
+    регистрирует функцию и возвращает её же — это и выражает тип.
+    """
+    typed: Callable[[_View], _View] = decorator
+    return typed
+
+
+def create_app(launcher: Launcher) -> Any:
+    """Создаёт Flask-приложение launcher'а (HTTP API и дашборд).
+
+    Маршруты: GET /healthz, GET /api/status, GET / (HTML),
+    POST /api/bootstrap, POST /api/workers, DELETE /api/workers/<name>,
+    POST /api/pods/<name>/delete, POST /api/bus/broadcast,
+    POST /api/teardown. Ошибки бизнес-логики отображаются в HTTP-коды
+    по ERROR_STATUS. Возвращает flask.Flask (тип Any: flask не
+    импортируется на уровне модуля).
+    """
+    # Ленивый импорт (Ruling R1): модуль импортируется и без flask.
+    from flask import Flask, Response, jsonify, request
 
     from rt_demo import dashboard
 
     app = Flask("rt_demo.launcher")
 
-    def body() -> dict:
+    def body() -> JsonDict:
+        """Возвращает JSON-тело запроса или {} для не-объекта."""
         data = request.get_json(silent=True)
         return data if isinstance(data, dict) else {}
 
-    def _error(exc):
+    def _error(exc: Exception) -> Any:
+        """Ответ {"error": ...} с HTTP-кодом по типу исключения."""
         return jsonify(error=error_message(exc)), http_status(exc)
 
     for exc_cls in ERROR_STATUS:
         app.register_error_handler(exc_cls, _error)
 
-    @app.get("/healthz")
-    def healthz():
+    @_typed_route(app.get("/healthz"))
+    def healthz() -> Any:
+        """Проверка живости процесса (liveness/readiness probe)."""
         return Response("ok", mimetype="text/plain")
 
-    @app.get("/api/status")
-    def api_status():
+    @_typed_route(app.get("/api/status"))
+    def api_status() -> Any:
+        """Полный статус launcher'а в JSON."""
         return jsonify(launcher.status())
 
-    @app.get("/")
-    def index():
+    @_typed_route(app.get("/"))
+    def index() -> Any:
+        """HTML-дашборд."""
         return Response(
             dashboard.render(launcher.status()), mimetype="text/html"
         )
 
-    @app.post("/api/bootstrap")
-    def api_bootstrap():
+    @_typed_route(app.post("/api/bootstrap"))
+    def api_bootstrap() -> Any:
+        """Запускает bootstrap в фоне (202) или 409, если он уже идёт."""
         if not launcher.start_bootstrap():
             raise ConflictError("bootstrap уже выполняется")
         return jsonify(started=True), 202
 
-    @app.post("/api/workers")
-    def api_scale():
+    @_typed_route(app.post("/api/workers"))
+    def api_scale() -> Any:
+        """Масштабирует worker'ов до {"count": N}."""
         return jsonify(launcher.scale(body().get("count")))
 
-    @app.delete("/api/workers/<name>")
-    def api_delete_worker(name):
+    @_typed_route(app.delete("/api/workers/<name>"))
+    def api_delete_worker(name: str) -> Any:
+        """Удаляет worker'а name."""
         return jsonify(launcher.delete_worker(name))
 
-    @app.post("/api/pods/<name>/delete")
-    def api_delete_pod(name):
+    @_typed_route(app.post("/api/pods/<name>/delete"))
+    def api_delete_pod(name: str) -> Any:
+        """Удаляет pod name."""
         return jsonify(launcher.delete_pod(name))
 
-    @app.post("/api/bus/broadcast")
-    def api_broadcast():
+    @_typed_route(app.post("/api/bus/broadcast"))
+    def api_broadcast() -> Any:
+        """Рассылает {"cmd": ...}; 503, если шина недоступна."""
         try:
             return jsonify(launcher.broadcast(body().get("cmd")))
         except BadRequestError:
             raise
-        except Exception as exc:  # noqa: BLE001 — шина недоступна
+        except Exception as exc:  # шина недоступна
             return jsonify(error=f"шина недоступна: {exc}"), 503
 
-    @app.post("/api/teardown")
-    def api_teardown():
+    @_typed_route(app.post("/api/teardown"))
+    def api_teardown() -> Any:
+        """Удаляет объекты демо, кроме launcher'а."""
         return jsonify(launcher.teardown())
 
     return app
 
 
-def _on_sigterm(signum, _frame):
-    """SIGTERM -> быстрый выход.
+def _on_sigterm(signum: int, _frame: FrameType | None) -> None:
+    """Быстро завершает процесс по SIGTERM.
 
-    Launcher работает PID 1 в контейнере: без обработчика SIGTERM игнорируется и pod
-    ждёт terminationGracePeriodSeconds до SIGKILL. Обработчик выполняется в главном
-    потоке, где werkzeug крутит serve_forever (select с шагом 0.5 с); SystemExit
-    прерывает его, finally в main гасит подписчика, остальные потоки — daemon.
+    Launcher работает PID 1 в контейнере: без обработчика SIGTERM
+    игнорируется и pod ждёт terminationGracePeriodSeconds до SIGKILL.
+    Обработчик выполняется в главном потоке, где werkzeug крутит
+    serve_forever (select с шагом 0.5 с); SystemExit прерывает его,
+    finally в main гасит подписчика, остальные потоки — daemon.
     """
     log.info("получен сигнал %d, launcher завершается", signum)
     raise SystemExit(0)
 
 
 def main() -> int:
+    """Точка входа процесса launcher'а; возвращает код выхода."""
     common.setup_logging("rt_demo.launcher")
     signal.signal(signal.SIGTERM, _on_sigterm)
     cfg = Config.from_env()
     k8s = make_k8s(cfg)
-    redis_factory = lambda: common.connect_redis(cfg)  # noqa: E731
+    redis_factory: RedisFactory = functools.partial(common.connect_redis, cfg)
     launcher = Launcher(k8s, cfg, redis_factory)
     stop = threading.Event()
     threading.Thread(
