@@ -1,0 +1,32 @@
+# Доступ к Redis-шине (pod'ы rt-demo/role=bus, порт redis = 6379) — только из pod'ов
+# демо (app.kubernetes.io/part-of=rt-demo) в namespace rt-system; прочий входящий
+# трафик к шине запрещён. Остальные pod'ы политика не затрагивает.
+#
+# ВНИМАНИЕ: CNI этого кластера — flannel (namespace kube-flannel), а flannel
+# NetworkPolicy НЕ применяет. Здесь политика декларативная (defence-in-depth) и
+# начнёт действовать только с CNI, поддерживающим NetworkPolicy (Calico, Cilium,
+# Canal и т. п.). Удаляется вместе с namespace (scripts/teardown.sh).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: redis-bus-ingress
+  namespace: rt-system
+  labels:
+    app.kubernetes.io/part-of: rt-demo
+spec:
+  podSelector:
+    matchLabels:
+      rt-demo/role: bus
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        # podSelector без namespaceSelector — pod'ы того же namespace (rt-system).
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/part-of: rt-demo
+      ports:
+        # Именованный порт контейнера redis (manifests.redis_deployment):
+        # 6379 по умолчанию, следует за REDIS_PORT без правки политики.
+        - protocol: TCP
+          port: redis
