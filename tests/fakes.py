@@ -35,7 +35,8 @@ class FakePubSub:
         self._redis._check()
         for ch in channels:
             self.channels.add(_s(ch))
-            self._redis._subscribers.setdefault(_s(ch), []).append(self)
+            with self._redis._lock:
+                self._redis._subscribers.setdefault(_s(ch), []).append(self)
             if not self._ignore:
                 self._queue.append({"type": "subscribe", "channel": _s(ch), "data": 1})
 
@@ -52,10 +53,11 @@ class FakePubSub:
 
     def close(self):
         self.closed = True
-        for ch in self.channels:
-            subs = self._redis._subscribers.get(ch, [])
-            if self in subs:
-                subs.remove(self)
+        with self._redis._lock:
+            for ch in self.channels:
+                subs = self._redis._subscribers.get(ch, [])
+                if self in subs:
+                    subs.remove(self)
 
 
 class FakeRedis:
@@ -171,7 +173,8 @@ class FakeRedis:
         self._check()
         channel, message = _s(channel), _s(message)
         self.published.append((channel, message))
-        subs = list(self._subscribers.get(channel, []))
+        with self._lock:
+            subs = list(self._subscribers.get(channel, []))
         for sub in subs:
             sub._deliver(channel, message)
         return len(subs)
@@ -179,6 +182,15 @@ class FakeRedis:
     def pubsub(self, ignore_subscribe_messages=False):
         self._check()
         return FakePubSub(self, ignore_subscribe_messages)
+
+    def flushall(self):
+        """Имитация рестарта Redis без персистентности: все данные пропадают."""
+        with self._lock:
+            self.data.clear()
+            self.sets.clear()
+            self.hashes.clear()
+            self.expiry.clear()
+        return True
 
     def close(self):
         pass

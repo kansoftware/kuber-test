@@ -63,7 +63,7 @@ class Worker:
         self.registered = False
         self.heartbeat_sec: float = HEARTBEAT_SEC
         self.retry_sec: float = RETRY_SEC
-        self.started_ts = time.time()
+        self.started_iso = common.iso_now()
 
     # --- пути и строки -------------------------------------------------
     @property
@@ -96,20 +96,30 @@ class Worker:
 
     # --- жизненный цикл ------------------------------------------------
     def register(self) -> bool:
-        """Регистрация на шине; True при успехе. Ошибки шины не пробрасываются."""
+        """Идемпотентная регистрация на шине; True при успехе. Ошибки шины не пробрасываются.
+
+        Вызывается при старте и на каждом heartbeat: после рестарта Redis или повторного
+        bus-initializer (удаление rt:*) worker сам восстанавливает SADD/HSET.
+        Событие started публикуется, только если worker отсутствовал в rt:workers.
+        """
         try:
-            self.redis.sadd(common.WORKERS_SET, self.name)
+            added = self.redis.sadd(common.WORKERS_SET, self.name)
             self.redis.hset(common.worker_key(self.name), mapping={
                 "pod": self.pod,
                 "node": self.node,
-                "started": common.iso_now(),
+                "started": self.started_iso,
             })
-            self.redis.publish(common.EVENTS_CHANNEL, self._event("started"))
+            if added:
+                self.redis.publish(common.EVENTS_CHANNEL, self._event("started"))
         except Exception as exc:  # noqa: BLE001
+            self.registered = False
             log.warning("шина недоступна, регистрация отложена: %s", exc)
             return False
+        if added:
+            log.info("%s на шине: %s pod=%s node=%s",
+                     "перерегистрирован" if self.registered else "зарегистрирован",
+                     self.name, self.pod, self.node)
         self.registered = True
-        log.info("зарегистрирован на шине: %s pod=%s node=%s", self.name, self.pod, self.node)
         return True
 
     def start(self) -> bool:
@@ -122,7 +132,7 @@ class Worker:
 
     def heartbeat(self) -> None:
         self._write(self.worker_log, "heartbeat")
-        if not self.registered and not self.register():
+        if not self.register():
             return
         try:
             self.redis.set(common.hb_key(self.name), str(time.time()), ex=HEARTBEAT_TTL_SEC)
@@ -230,6 +240,7 @@ def run(worker: Worker, stop: threading.Event, listen_port: int = 0) -> None:
         while not stop.is_set():
             worker.heartbeat()
             stop.wait(worker.heartbeat_sec)
+        log.info("получен сигнал остановки, останавливаюсь")
     finally:
         if server is not None:
             server.shutdown()
@@ -270,8 +281,11 @@ def main() -> int:
     stop = threading.Event()
 
     def _on_signal(signum, _frame):
-        log.info("получен сигнал %d, останавливаюсь", signum)
-        stop.set()
+        # Обработчик выполняется в главном потоке, который может держать внутренний
+        # Lock Event'а (внутри stop.wait). Прямой stop.set() или logging здесь
+        # могут взять тот же нереентерабельный Lock -> самоблокировка. Поэтому
+        # set() выполняет отдельный поток; главный поток отпустит Lock в wait().
+        threading.Thread(target=stop.set, name=f"signal-{signum}", daemon=True).start()
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)

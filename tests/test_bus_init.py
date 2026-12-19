@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import tempfile
 import unittest
@@ -6,6 +7,20 @@ import unittest
 import _path  # noqa: F401
 from fakes import FakeConnectionError, FakeRedis
 from rt_demo import bus_init
+
+
+_RT_LOG = logging.getLogger("rt_demo")
+
+
+def setUpModule():
+    # Ожидаемые ошибки (таймаут PING) не засоряют вывод тестов.
+    _RT_LOG.addHandler(logging.NullHandler())
+    _RT_LOG.propagate = False
+
+
+def tearDownModule():
+    _RT_LOG.handlers[:] = [h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)]
+    _RT_LOG.propagate = True
 
 
 class FakeClock:

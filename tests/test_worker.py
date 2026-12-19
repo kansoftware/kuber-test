@@ -1,5 +1,7 @@
 import json
+import logging
 import os
+import signal
 import socket
 import tempfile
 import threading
@@ -9,6 +11,21 @@ import unittest
 import _path  # noqa: F401
 from fakes import FakeRedis
 from rt_demo import worker as wmod
+
+
+_RT_LOG = logging.getLogger("rt_demo")
+
+
+def setUpModule():
+    # Ожидаемые предупреждения (шина down) не засоряют вывод тестов;
+    # assertLogs при этом продолжает работать.
+    _RT_LOG.addHandler(logging.NullHandler())
+    _RT_LOG.propagate = False
+
+
+def tearDownModule():
+    _RT_LOG.handlers[:] = [h for h in _RT_LOG.handlers if not isinstance(h, logging.NullHandler)]
+    _RT_LOG.propagate = True
 
 
 def events(r, type_=None):
@@ -105,6 +122,54 @@ class HeartbeatTest(WorkerTestBase):
         self.assertEqual(len(self.read("workers", "rt-worker-001.log")), 1)
 
 
+class ReRegisterTest(WorkerTestBase):
+    """I1: после удаления rt:* (повторный bus-initializer / рестарт Redis) worker возвращается."""
+
+    def test_reregister_after_wipe(self):
+        self.w.start()
+        self.w.heartbeat()
+        self.r.flushall()
+        with self.assertLogs("rt_demo.worker", level="INFO") as cm:
+            self.w.heartbeat()
+        self.assertTrue(any("перерегистрирован" in m for m in cm.output))
+        self.assertEqual(self.r.smembers("rt:workers"), {"rt-worker-001"})
+        h = self.r.hgetall("rt:worker:rt-worker-001")
+        self.assertEqual((h["pod"], h["node"]), ("pod-a", "node-1"))
+        self.assertIsNotNone(self.r.get("rt:hb:rt-worker-001"))
+        self.assertEqual(len(events(self.r, "started")), 2)  # появление снова видно на шине
+
+    def test_reregister_after_rt_keys_deleted_by_bus_init(self):
+        from rt_demo import bus_init
+        self.w.start()
+        bus_init.reset_bus(self.r)
+        self.w.heartbeat()
+        self.assertEqual(self.r.scard("rt:workers"), 1)
+        self.assertIn("pod", self.r.hgetall("rt:worker:rt-worker-001"))
+
+    def test_reregister_after_outage_and_wipe(self):
+        self.w.start()
+        self.r.down = True
+        self.w.heartbeat()
+        self.assertFalse(self.w.registered)
+        self.r.down = False
+        self.r.flushall()
+        self.w.heartbeat()
+        self.assertEqual(self.r.smembers("rt:workers"), {"rt-worker-001"})
+
+    def test_no_duplicate_started_while_registered(self):
+        self.w.start()
+        for _ in range(3):
+            self.w.heartbeat()
+        self.assertEqual(len(events(self.r, "started")), 1)
+
+    def test_started_field_stable(self):
+        self.w.start()
+        first = self.r.hgetall("rt:worker:rt-worker-001")["started"]
+        self.r.flushall()
+        self.w.heartbeat()
+        self.assertEqual(self.r.hgetall("rt:worker:rt-worker-001")["started"], first)
+
+
 class CommandTest(WorkerTestBase):
     def test_ping(self):
         self.w.start()
@@ -146,7 +211,7 @@ class CommandTest(WorkerTestBase):
         self.assertEqual(len(events(self.r, "pong")), 1)
 
     def test_listener_reconnects(self):
-        self.w.retry_sec = 0.01
+        self.w.retry_sec = 0.05
         self.r.down = True
         stop = threading.Event()
         t = threading.Thread(target=self.w.listen_commands, args=(stop,), daemon=True)
@@ -240,6 +305,35 @@ class RunTest(WorkerTestBase):
         self.assertEqual(len(events(self.r, "started")), 1)
         self.assertEqual(len(events(self.r, "stopping")), 1)
         self.assertEqual(self.r.smembers("rt:workers"), set())
+
+
+class SignalTest(unittest.TestCase):
+    """M1: обработчик сигнала не вызывает stop.set() синхронно в главном потоке."""
+
+    def test_sigterm_stops_main(self):
+        from unittest import mock
+        captured = {}
+        stop_seen = threading.Event()
+
+        def fake_run(worker, stop, port):
+            captured["stop"] = stop
+            os.kill(os.getpid(), signal.SIGTERM)
+            self.assertTrue(stop.wait(2))
+            stop_seen.set()
+
+        old_term = signal.getsignal(signal.SIGTERM)
+        old_int = signal.getsignal(signal.SIGINT)
+        try:
+            with tempfile.TemporaryDirectory() as d, \
+                    mock.patch.object(wmod, "run", fake_run), \
+                    mock.patch.object(wmod.common, "setup_logging"), \
+                    mock.patch.object(wmod, "worker_from_env",
+                                      return_value=(wmod.Worker("w", "p", "n", d, FakeRedis()), 0)):
+                self.assertEqual(wmod.main(), 0)
+        finally:
+            signal.signal(signal.SIGTERM, old_term)
+            signal.signal(signal.SIGINT, old_int)
+        self.assertTrue(stop_seen.is_set())
 
 
 class FromEnvTest(unittest.TestCase):
