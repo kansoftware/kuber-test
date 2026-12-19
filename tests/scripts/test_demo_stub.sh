@@ -22,6 +22,8 @@
 #      старые не засчитываются: ✗, exit 1
 #   д  launcher перезапущен между запоминанием seq и ответами (events_seq меньше
 #      запомненного) — новые события засчитываются, exit 0
+#   е  /api/status падает в момент снятия базового seq (шаг 3 и ping), в буфере
+#      старые события — ✗ «базовый events_seq получен», старые не засчитаны, exit 1
 #   teardown: логи сохраняются в LOG_DIR; kubectl logs падает — предупреждение,
 #      teardown продолжается, exit 0
 # Условия expect вычисляются через eval позже, поэтому в одинарных кавычках.
@@ -86,7 +88,14 @@ def ready():
 code, body = 200, {}
 if path == "/healthz":
     body = {"ok": True}
+elif path == "/api/status" and st.get("status_skip", 0) == 0 and st.get("status_fail", 0) > 0:
+    st["status_fail"] -= 1  # имитация сбоя /api/status
+    json.dump(st, open(os.environ["STATE"], "w"))
+    sys.stderr.write("curl: (28) Operation timed out\n")
+    sys.exit(28)
 elif path == "/api/status":
+    if st.get("status_skip", 0) > 0:
+        st["status_skip"] -= 1
     evs = list(reversed(st["events"]))
     body = {
         "namespace": "rt-system", "total_workers": st["total"],
@@ -161,6 +170,12 @@ if a[:1] == ["logs"]:
         sys.stderr.write("error: deployments.apps \"rt-launcher\" not found\n")
         sys.exit(1)
     print("2026-12-19T16:00:00.000000000Z launcher: старт")
+    if "--previous" in a and os.environ.get("STUB_PREVIOUS"):
+        print("2026-12-19T15:59:00.000000000Z launcher: упал")
+        sys.exit(0)
+    if "--previous" in a:
+        sys.stderr.write("previous terminated container not found\n")
+        sys.exit(1)
     print("2026-12-19T16:00:01.000000000Z launcher: bootstrap done")
 elif s.startswith("get deploy redis-bus"):
     print(st["redis_ready"] or "", end="")
@@ -172,6 +187,14 @@ elif s.startswith("get pods -l app=rt-worker-001 -o jsonpath"):
 elif s.startswith("get pods -l rt-demo/role=worker -o jsonpath"):
     for k in range(1, st["deps"] + 1):
         print("rt-worker-%03d-x|node-%s|Running|" % (k, "ab"[k % 2]))
+elif s in ("get pods -l app=rt-worker-001 -o wide", "get pods -l rt-demo/role=worker -o wide"):
+    # Перед seq_now шага 3 / шага 6: сбой /api/status ровно на время снятия базы
+    # (на шаге 6 первый вызов статуса — alive_count — проходит).
+    if os.environ.get("STUB_BASELINE_FAIL"):
+        st["status_skip"] = 0 if "rt-worker-001" in s else 1
+        st["status_fail"] = 3
+        json.dump(st, open(os.environ["STATE"], "w"))
+    print("[stub kubectl] " + s)
 elif s.startswith("get pods --no-headers"):
     pass  # teardown: pod'ов не осталось
 elif s.startswith("get namespace") or s.startswith("delete") or s.startswith("get ns"):
@@ -193,13 +216,14 @@ st.update(json.loads(sys.argv[1]))
 print(json.dumps(st))
 PYEOF
 }
-# Старые события (будто из прошлого прогона): stopping/started rt-worker-001 и
-# pong/touched от 30 worker'ов, seq 1..62.
+# Старые события (будто из прошлого прогона): pong/touched от 30 worker'ов и
+# stopping/started rt-worker-001; в буфере (50) — последние 50, seq 13..62.
 OLD_EVENTS=$(python3 -c '
 import json
-ev = [{"type": "stopping", "worker": "rt-worker-001"}, {"type": "started", "worker": "rt-worker-001"}]
+ev = []
 for t in ("pong", "touched"):
     ev += [{"type": t, "worker": "rt-worker-%03d" % k} for k in range(1, 31)]
+ev += [{"type": "stopping", "worker": "rt-worker-001"}, {"type": "started", "worker": "rt-worker-001"}]
 ev = ev[-50:]
 for i, e in enumerate(ev, 13):
     e.update(seq=i, ts=1766000000 + i, pod="old", node="node-a")
@@ -232,7 +256,7 @@ run_demo a "" DEMO_AUTO=1 DEMO_TEARDOWN=1
 expect "exit 0" '[ $RC -eq 0 ]'
 expect "preflight: готово" 'has a "готово: bootstrap done"'
 expect "нет ✗" '! has a "✗"'
-expect "итог Проверок: 11, ошибок: 0" 'has a "Проверок: 11, ошибок: 0"'
+expect "итог Проверок: 12, ошибок: 0 (с teardown.sh)" 'has a "Проверок: 12, ошибок: 0" && has a "✓ teardown.sh выполнен (код 0)"'
 expect "stopping/started ✓" 'has a "✓ событие stopping" && has a "✓ событие started"'
 expect "масштабирование 30 → 10 и 10 → 20" 'has a "Масштабирование: 30 → 10" && has a "Масштабирование: 10 → 20"'
 expect "Deployment'ов = цели ✓" 'has a "✓ worker Deployment'"'"'ов: 10 (цель 10)" && has a "✓ worker Deployment'"'"'ов: 20 (цель 20)"'
@@ -290,6 +314,16 @@ expect "exit 0" '[ $RC -eq 0 ]'
 expect "замечен перезапуск launcher'а" 'has d "launcher перезапущен (events_seq"'
 expect "pong/touched засчитаны" 'has d "✓ pong: 20 из 20" && has d "✓ touched: 20 из 20"'
 
+echo "(е) /api/status недоступен при снятии базового seq, старые события в буфере"
+state "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d.update(pod_events=False, replies=False); print(json.dumps(d))' "$OLD_EVENTS")"
+run_demo e "" DEMO_AUTO=1 STUB_BASELINE_FAIL=1
+expect "exit 1" '[ $RC -eq 1 ]'
+expect "✗ базовый seq на шаге 3 и для ping" 'has e "✗ базовый events_seq получен (шаг 3)" && has e "✗ базовый events_seq получен (ping)"'
+expect "старые stopping/started не засчитаны" 'has e "✗ событие stopping" && has e "✗ событие started"'
+expect "старые pong не засчитаны" 'has e "✗ pong: 0 из 20"'
+expect "старые события не показаны" '! has e "pod=old"'
+expect "сценарий дошёл до конца, итог 13/6" 'has e "Шаг 8." && has e "Проверок: 13, ошибок: 6"'
+
 echo "teardown: логи launcher'а"
 state '{}'
 mkdir -p "$WORK/logs"
@@ -299,6 +333,11 @@ expect "exit 0" '[ $RC -eq 0 ]'
 LOGF=$(find "$WORK/logs" -name "rt-launcher-*.log" | head -n 1)
 expect "файл rt-launcher-<UTC>.log создан" '[[ "$(basename "$LOGF")" =~ ^rt-launcher-[0-9]{8}T[0-9]{6}Z\.log$ ]]'
 expect "в файле логи с временем" 'grep -q "^2026-12-19T16:00:01.000000000Z launcher: bootstrap done" "$LOGF"'
+expect "нет --previous — файла *-previous.log нет" '! ls "$WORK"/logs/*-previous.log >/dev/null 2>&1'
+rm -rf "$WORK/logs3"; mkdir -p "$WORK/logs3"
+env PATH="$BIN:$PATH" LOG_DIR="$WORK/logs3" STUB_PREVIOUS=1 LAUNCHER_HOST=stub \
+    bash "$ROOT/scripts/teardown.sh" >"$WORK/t3.out" 2>&1
+expect "есть --previous — сохранён в *-previous.log" 'grep -q "launcher: упал" "$WORK"/logs3/rt-launcher-*Z-previous.log'
 expect "путь показан в выводе" 'has t1 "Сохранение логов launcher'"'"'а в $WORK/logs/rt-launcher-"'
 env PATH="$BIN:$PATH" LOG_DIR="$WORK/logs" STUB_LOGS_FAIL=1 LAUNCHER_HOST=stub \
     bash "$ROOT/scripts/teardown.sh" >"$WORK/t2.out" 2>&1

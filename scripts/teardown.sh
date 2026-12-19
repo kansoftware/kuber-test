@@ -10,7 +10,8 @@
 # Порядок:
 #   0. логи launcher'а (kubectl logs deploy/rt-launcher --all-containers --timestamps)
 #      сохраняются в ${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log; не удалось —
-#      только предупреждение.
+#      только предупреждение. Логи предыдущего контейнера (--previous), если он
+#      был, — в rt-launcher-<время UTC>-previous.log.
 #   1. POST /api/teardown (с заголовком X-RT-Demo: 1) — launcher останавливает
 #      идущий bootstrap (ждёт до 60 с) и удаляет worker'ы, redis-bus, Job (всё с
 #      part-of=rt-demo, кроме себя). Ответ 409 «bootstrap ещё выполняется» —
@@ -37,7 +38,7 @@ DELETE_PV=0
 for arg in "$@"; do
     case "$arg" in
         --all) DELETE_PV=1 ;;
-        -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
         *) echo "ОШИБКА: неизвестный аргумент: $arg (допустимо: --all)" >&2; exit 2 ;;
     esac
 done
@@ -56,6 +57,15 @@ if kubectl get namespace "$NS" >/dev/null 2>&1; then
     else
         rm -f "$log_file" 2>/dev/null || true
         echo "ПРЕДУПРЕЖДЕНИЕ: не удалось сохранить логи launcher'а в $log_file" >&2
+    fi
+    # Если контейнер launcher'а перезапускался, полезные логи — в предыдущем
+    # экземпляре. Его нет — молча пропускаем.
+    prev_file="${log_file%.log}-previous.log"
+    if kubectl -n "$NS" logs deploy/rt-launcher --all-containers --timestamps --previous \
+        >"$prev_file" 2>/dev/null; then
+        echo "  логи предыдущего контейнера: $prev_file"
+    else
+        rm -f "$prev_file" 2>/dev/null || true
     fi
 
     say "Удаление объектов демо через launcher: POST /api/teardown"

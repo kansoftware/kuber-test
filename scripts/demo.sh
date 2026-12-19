@@ -153,24 +153,41 @@ if s.get("k8s_error"):
 }
 
 # seq_now — events_seq из /api/status (seq последнего события; 0, если событий нет).
+# Статус недоступен (3 попытки через 1 с) — печатает «-»: базы нет, и события
+# после неё не засчитываются (иначе старые события буфера сошли бы за новые).
 seq_now() {
-    { api_status || true; } | python3 -c '
+    local try out
+    for try in 1 2 3; do
+        out=$({ api_status 2>/dev/null || true; } | python3 -c '
 import json, sys
 try:
     print(int(json.load(sys.stdin).get("events_seq") or 0))
-except ValueError:
-    print("# статус launcher'"'"'а недоступен: events_seq считается 0", file=sys.stderr)
-    print(0)
-'
+except (ValueError, TypeError, AttributeError):
+    sys.exit(1)
+') && { echo "$out"; return 0; }
+        [ "$try" -lt 3 ] && sleep 1
+    done
+    echo "-"
+}
+# baseline_ok <seq> <где> — ✗, если базовый seq не получен (seq_now вернул «-»).
+baseline_ok() {
+    [ "$1" != "-" ] && return 0
+    note "статус launcher'а недоступен — базовый events_seq не получен, новые события не засчитываются"
+    check "базовый events_seq получен ($2)" false
+    return 1
 }
 
 # Разбор событий из /api/status. Аргументы: режим (show|count), seq, типы через
 # запятую, worker, сколько показать. Новые — события с seq > заданного. Если
 # events_seq меньше заданного, launcher перезапущен (нумерация началась заново) —
-# новыми считаются все события буфера.
+# новыми считаются все события буфера. seq «-» (базы нет) — новых событий нет.
 read -r -d '' EV_PY <<'EOF' || true
 import json, sys, time
-mode, since = sys.argv[1], int(sys.argv[2] or 0)
+mode = sys.argv[1]
+if sys.argv[2] == "-":
+    print(0 if mode == "count" else "(базовый seq не получен: события не засчитываются)")
+    sys.exit(0)
+since = int(sys.argv[2] or 0)
 types = set(filter(None, sys.argv[3].split(",")))
 worker, limit = sys.argv[4], int(sys.argv[5] or 25)
 try:
@@ -341,6 +358,7 @@ if [ -z "$OLD_POD" ]; then
 else
     run "$K get pods -l app=rt-worker-001 -o wide"
     seq0=$(seq_now)
+    baseline_ok "$seq0" "шаг 3" || true
     if post_ok "/api/pods/$OLD_POD/delete"; then
         note "Deployment создаёт новый pod; ждём, пока он станет Running (до 60 с)"
         deadline=$((SECONDS + 60))
@@ -418,6 +436,7 @@ broadcast_check() {
     local cmd=$1 reply=$2 seq0 alive got=0 deadline
     alive=$(alive_count)
     seq0=$(seq_now)
+    baseline_ok "$seq0" "$cmd" || true
     note "живых worker'ов по heartbeat: $alive; ждём $reply от каждого (до ${REPLY_WAIT} с, события после seq $seq0)"
     if post_ok /api/bus/broadcast "{\"cmd\": \"$cmd\"}"; then
         deadline=$((SECONDS + REPLY_WAIT))
@@ -478,7 +497,10 @@ if [ "$DEMO_AUTO" != "1" ]; then
         *) note "teardown пропущен. Удалить позже: scripts/teardown.sh"; finish ;;
     esac
 fi
-run "\"$ROOT/scripts/teardown.sh\""
+printf '%s$ %s%s\n' "$C" "$ROOT/scripts/teardown.sh" "$N"
+td_rc=0
+"$ROOT/scripts/teardown.sh" || td_rc=$?
+check "teardown.sh выполнен (код $td_rc)" "[ $td_rc -eq 0 ]"
 run "kubectl get ns $NS"
 note "Демонстрация завершена"
 finish
