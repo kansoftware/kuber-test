@@ -89,13 +89,16 @@ def _pods(status: dict[str, Any]) -> str:
 
 
 def _events(status: dict[str, Any]) -> str:
-    """Таблица последних событий шины; лишние поля — JSON в «Прочее»."""
+    """Таблица последних событий шины; лишние поля — JSON в «Прочее».
+
+    Служебный номер приёма "seq" (для клиентов API) не показывается.
+    """
     rows: list[list[str]] = []
     for ev in status.get("events") or []:
         extra = {
             k: v
             for k, v in ev.items()
-            if k not in ("type", "worker", "pod", "node", "ts")
+            if k not in ("type", "worker", "pod", "node", "ts", "seq")
         }
         rows.append(
             [

@@ -83,6 +83,9 @@ WORKER_NAME_RE = re.compile(r"^rt-worker-(\d{3,})$")
 # Имя объекта Kubernetes (DNS-1123 subdomain).
 K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 BROADCAST_COMMANDS = ("ping", "touch")
+# Подсказка, когда шины (Deployment redis-bus) нет: после teardown или до
+# первого bootstrap. Используется в 409 у scale и в 503 у broadcast.
+BUS_MISSING_HINT = "шина не развёрнута, выполните POST /api/bootstrap"
 # Pod'ы на дашборде: только объекты демо (включая сам launcher).
 POD_SELECTOR = f"{m.PART_OF_KEY}={m.PART_OF_VALUE}"
 # Заголовок, обязательный для изменяющих запросов (защита от CSRF).
@@ -585,7 +588,13 @@ def make_k8s(cfg: Config) -> K8sOps:
 
 
 class EventBuffer:
-    """Кольцевой буфер последних событий rt:events (потокобезопасный)."""
+    """Кольцевой буфер последних событий rt:events (потокобезопасный).
+
+    Каждое событие получает поле "seq" — монотонный номер приёма в этом
+    launcher'е (1, 2, ...). Нумерация не зависит от часов узлов и не
+    сбрасывается при вытеснении старых событий из кольца, поэтому клиент
+    может запомнить последний seq и потом показать только более новые.
+    """
 
     def __init__(self, maxlen: int = EVENTS_MAXLEN) -> None:
         """Создаёт буфер на maxlen последних событий."""
@@ -593,12 +602,14 @@ class EventBuffer:
             maxlen=maxlen
         )
         self._lock = threading.Lock()
+        self._seq = 0
 
     def add(self, raw: Any) -> JsonDict:
         """Добавляет событие и возвращает его в виде dict.
 
         raw — JSON-объект (str/bytes); иное сохраняется как
         ``{"type": "raw", "data": ...}``. Без "ts" ставится текущее время.
+        Поле "seq" ставится под блокировкой (пришедшее в raw заменяется).
         """
         if isinstance(raw, bytes):
             raw = raw.decode("utf-8", "replace")
@@ -611,11 +622,13 @@ class EventBuffer:
             ev = {"type": "raw", "data": str(raw)}
         ev.setdefault("ts", time.time())
         with self._lock:
+            self._seq += 1
+            ev["seq"] = self._seq
             self._items.append(ev)
         return ev
 
     def recent(self) -> list[JsonDict]:
-        """Возвращает события, новые первыми."""
+        """Возвращает события (с полем "seq"), новые первыми."""
         with self._lock:
             return list(reversed(self._items))
 
@@ -913,10 +926,15 @@ class Launcher:
 
         Лишние worker'ы и осиротевшие Service удаляются, недостающие
         создаются пачками. Возвращает {"count", "created", "deleted"}.
-        Бросает BadRequestError при некорректном count.
+        Бросает BadRequestError при некорректном count и ConflictError,
+        если шины (Deployment redis-bus) нет — например, после teardown:
+        worker'ы без шины бесполезны, сначала нужен bootstrap. Тогда
+        ничего не создаётся и не удаляется.
         """
         count = validate_count(count, self.max_workers)
         with self._scale_lock:
+            if self.k8s.get("Deployment", m.REDIS_NAME) is None:
+                raise ConflictError(BUS_MISSING_HINT)
             deps = [
                 _name(d)
                 for d in self.k8s.list("Deployment", m.WORKER_SELECTOR)
@@ -995,7 +1013,9 @@ class Launcher:
         bootstrap мог бы создать объект между ensure() уже после того,
         как teardown перечислил объекты, и тот пережил бы teardown.
         Если поток не остановился вовремя — ConflictError, ничего не
-        удаляется. Возвращает {"deleted": {kind: имена}}.
+        удаляется. После удаления фаза bootstrap — "torn-down" (ошибка
+        сброшена): шины больше нет, scale отвечает 409 до bootstrap.
+        Возвращает {"deleted": {kind: имена}}.
         """
         with self._boot_lock:
             cancel = self._boot_cancel
@@ -1021,6 +1041,10 @@ class Launcher:
                     _name(o) for o in self.k8s.list(kind, m.TEARDOWN_SELECTOR)
                 ]
                 deleted[kind] = [n for n in names if self.k8s.delete(kind, n)]
+        with self._boot_lock:
+            # Новый bootstrap, запущенный во время удаления, не затираем.
+            if not self._boot["running"]:
+                self._boot.update(phase="torn-down", error=None)
         log.info("teardown: %s", deleted)
         return {"deleted": deleted}
 
@@ -1124,9 +1148,12 @@ class Launcher:
         """Собирает статус для API и дашборда.
 
         Ошибки Kubernetes API и шины не пробрасываются, а попадают в поля
-        "k8s_error" и "bus". Список общей папки ("shared") берётся из
-        кэша :class:`SharedCache`, без обращения к файловой системе.
+        "k8s_error" и "bus". "events_seq" — seq последнего принятого
+        события (0, если событий не было). Список общей папки ("shared")
+        берётся из кэша :class:`SharedCache`, без обращения к файловой
+        системе.
         """
+        events = self.events.recent()
         out: JsonDict = {
             "namespace": self.cfg.namespace,
             "total_workers": self.cfg.total_workers,
@@ -1136,7 +1163,9 @@ class Launcher:
             "k8s_error": None,
             "bus": "ok",
             "workers_alive": [],
-            "events": self.events.recent(),
+            "events": events,
+            # Из того же снимка, что и "events": согласовано с ними.
+            "events_seq": events[0]["seq"] if events else 0,
             # Только кэш: зависший NFS не блокирует статус (I2).
             "shared": self.shared.snapshot(),
         }
@@ -1338,13 +1367,18 @@ def create_app(launcher: Launcher) -> Any:
 
     @_typed_route(app.post("/api/bus/broadcast"))
     def api_broadcast() -> Any:
-        """Рассылает {"cmd": ...}; 503, если шина недоступна."""
+        """Рассылает {"cmd": ...}; 503 с подсказкой, если шина недоступна."""
         try:
             return jsonify(launcher.broadcast(body().get("cmd")))
         except BadRequestError:
             raise
         except Exception as exc:  # шина недоступна
-            return jsonify(error=f"шина недоступна: {exc}"), 503
+            return (
+                jsonify(
+                    error=f"шина недоступна: {exc}; если {BUS_MISSING_HINT}"
+                ),
+                503,
+            )
 
     @_typed_route(app.post("/api/teardown"))
     def api_teardown() -> Any:

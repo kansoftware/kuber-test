@@ -22,6 +22,7 @@ from unittest import mock
 import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
 from fakes import FakeClock, FakeK8s, FakeRedis, JsonDict
 from rt_demo import launcher
+from rt_demo import manifests as m
 from rt_demo.config import Config
 
 HAVE_FLASK = importlib.util.find_spec("flask") is not None
@@ -67,6 +68,10 @@ class HttpTest(unittest.TestCase):
             shared_dir=tempfile.mkdtemp(),
         )
         self.k8s = FakeK8s(launcher.K8sApiError)
+        # Шина развёрнута (без записи в k8s.calls): иначе /api/workers -> 409.
+        self.k8s.objects[("Deployment", m.REDIS_NAME)] = m.redis_deployment(
+            cfg
+        )
         self.redis = FakeRedis()
         self.clock = FakeClock()
         self.la = launcher.Launcher(
@@ -262,6 +267,30 @@ class HttpTest(unittest.TestCase):
             503,
         )
         self.assertIn("шина недоступна", err)
+        self.assertIn("POST /api/bootstrap", err)
+
+    def test_workers_409_after_teardown(self) -> None:
+        """После teardown /api/workers -> 409 с подсказкой, ничего не создано.
+
+        Фаза bootstrap в /api/status — torn-down.
+        """
+        self.assertEqual(
+            self.call("POST", "/api/teardown", None, CSRF).status_code, 200
+        )
+        self.k8s.calls.clear()
+        err = self.assert_json_error(
+            self.call("POST", "/api/workers", {"count": 5}, CSRF), 409
+        )
+        self.assertEqual(
+            err, "шина не развёрнута, выполните POST /api/bootstrap"
+        )
+        self.assertEqual(
+            [c for c in self.k8s.calls if c[0] in ("create", "replace")], []
+        )
+        self.assertEqual(self.k8s.names("Deployment"), [])
+        st = self.call("GET", "/api/status").get_json()
+        self.assertEqual(st["bootstrap"]["phase"], "torn-down")
+        self.assertEqual(st["events_seq"], 0)
 
     def test_bootstrap_202_then_409(self) -> None:
         """/api/bootstrap: 202 при старте, 409 пока идёт, 202 после."""

@@ -46,7 +46,12 @@ def sample(**over: Any) -> dict[str, Any]:
         "bus": "ok",
         "k8s_error": None,
         "events": [
-            {"type": "pong", "worker": "rt-worker-001", "ts": 1700000000}
+            {
+                "type": "pong",
+                "worker": "rt-worker-001",
+                "ts": 1700000000,
+                "seq": 7,
+            }
         ],
         "shared": {
             "dir": "/shared",
@@ -89,6 +94,8 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("astra-worker1", html)
         self.assertIn("events.log", html)
         self.assertIn("pong", html)
+        # служебный seq не попадает в «Прочее»
+        self.assertNotIn("seq", html)
         self.assertIn("/api/bus/broadcast", html)
         self.assertIn("/api/teardown", html)
         self.assertIn("/api/bootstrap", html)

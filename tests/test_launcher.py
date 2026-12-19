@@ -89,6 +89,16 @@ def make(
     return la, k8s, r, clock
 
 
+def add_bus(k8s: FakeK8s, cfg: Config) -> None:
+    """Кладёт Deployment redis-bus в FakeK8s без записи в k8s.calls.
+
+    Без шины scale() отвечает ConflictError (worker'ы без неё бесполезны).
+    """
+    body = copy.deepcopy(m.redis_deployment(cfg))
+    body.setdefault("status", {})
+    k8s.objects[("Deployment", m.REDIS_NAME)] = body
+
+
 class ImportTest(unittest.TestCase):
     """Ленивые импорты тяжёлых зависимостей."""
 
@@ -437,6 +447,7 @@ class ScaleTest(unittest.TestCase):
     def test_scale_up_and_down(self) -> None:
         """Метод scale создаёт недостающих и удаляет лишних worker'ов."""
         la, k8s, _, clock = make()
+        add_bus(k8s, la.cfg)
         res = la.scale(5)
         self.assertEqual(
             res["created"], [m.worker_name(i) for i in range(1, 6)]
@@ -452,12 +463,15 @@ class ScaleTest(unittest.TestCase):
                 "rt-worker-002",
             ],
         )
-        self.assertEqual(k8s.names("Deployment"), ["rt-worker-001"])
+        self.assertEqual(
+            k8s.names("Deployment"), [m.REDIS_NAME, "rt-worker-001"]
+        )
         self.assertEqual(k8s.names("Service"), ["rt-worker-001"])
 
     def test_scale_fills_gap(self) -> None:
         """Метод scale восполняет пропавший Deployment по WORKER_SELECTOR."""
         la, k8s, _, _ = make()
+        add_bus(k8s, la.cfg)
         la.scale(3)
         k8s.delete("Deployment", "rt-worker-002")
         k8s.calls.clear()
@@ -467,6 +481,7 @@ class ScaleTest(unittest.TestCase):
     def test_orphan_service_removed(self) -> None:
         """Service без Deployment'а удаляется при scale."""
         la, k8s, _, _ = make()
+        add_bus(k8s, la.cfg)
         la.scale(2)
         k8s.delete("Deployment", "rt-worker-002")
         la.scale(1)
@@ -493,6 +508,7 @@ class SingleOpsTest(unittest.TestCase):
     def test_delete_worker(self) -> None:
         """delete_worker удаляет Deployment и Service, проверяет имя."""
         la, k8s, _, _ = make()
+        add_bus(k8s, la.cfg)
         la.scale(3)
         self.assertEqual(
             la.delete_worker("rt-worker-001"),
@@ -508,6 +524,7 @@ class SingleOpsTest(unittest.TestCase):
     def test_delete_worker_takes_scale_lock(self) -> None:
         """delete_worker ждёт освобождения блокировки scale."""
         la, k8s, _, _ = make()
+        add_bus(k8s, la.cfg)
         la.scale(1)
         done = threading.Event()
         with la._scale_lock:
@@ -826,7 +843,8 @@ class BootstrapTest(unittest.TestCase):
             time.sleep(0.005)
         la.teardown()
         join_bootstrap(la)
-        self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        # bootstrap завершился как cancelled, затем teardown -> torn-down
+        self.assertEqual(la.bootstrap_status()["phase"], "torn-down")
         self.assertNotIn(("create", "Job", m.BUS_INIT_NAME), k8s.calls)
 
     def _paused_bootstrap(
@@ -886,7 +904,7 @@ class BootstrapTest(unittest.TestCase):
         t.join(5)
         self.assertFalse(t.is_alive())
         join_bootstrap(la)
-        self.assertEqual(la.bootstrap_status()["phase"], "cancelled")
+        self.assertEqual(la.bootstrap_status()["phase"], "torn-down")
         for kind in ("Deployment", "Service", "Job"):
             self.assertEqual(k8s.names(kind), [], kind)
         self.assertIn(m.REDIS_NAME, result["res"]["deleted"]["Service"])
@@ -906,33 +924,64 @@ class BootstrapTest(unittest.TestCase):
         la.teardown()
         self.assertEqual(k8s.names("Deployment"), [])
 
-    def test_scale_works_after_teardown(self) -> None:
-        """После teardown работают scale и новый bootstrap."""
-        # Регрессия Important #1: teardown не должен ломать scale
-        # и следующий bootstrap.
-        la, k8s, _, clock = make()
+    def test_teardown_sets_torn_down(self) -> None:
+        """После teardown фаза bootstrap — torn-down, ошибка сброшена."""
+        la, k8s, _, _ = make()
+        la._finish("error", "старая ошибка")
+        la.teardown()
+        st = la.status()["bootstrap"]
+        self.assertEqual((st["phase"], st["error"]), ("torn-down", None))
+        self.assertFalse(st["running"])
+
+    def test_scale_conflict_after_teardown(self) -> None:
+        """Без шины scale -> ConflictError, ничего не создаёт; bootstrap чинит.
+
+        Регрессия прогона 2026-12-19: после teardown POST /api/workers
+        создавал worker'ов без redis-bus.
+        """
+        la, k8s, _, _ = make()
         k8s.status_hook = ready_hook
         la.bootstrap()
         la.teardown()
+        self.assertEqual(la.bootstrap_status()["phase"], "torn-down")
+        k8s.calls.clear()
+        with self.assertRaises(launcher.ConflictError) as cm:
+            la.scale(4)
+        self.assertEqual(str(cm.exception), launcher.BUS_MISSING_HINT)
+        self.assertEqual(
+            str(cm.exception),
+            "шина не развёрнута, выполните POST /api/bootstrap",
+        )
+        self.assertEqual(launcher.http_status(cm.exception), 409)
         self.assertEqual(k8s.names("Deployment"), [])
+        self.assertEqual(k8s.names("Service"), [])
+        self.assertEqual(
+            [c for c in k8s.calls if c[0] in ("create", "replace", "delete")],
+            [],
+        )
+        # после нового bootstrap scale снова работает
+        k8s.get_counts.clear()
+        la.bootstrap()
+        self.assertEqual(la.bootstrap_status()["phase"], "done")
         res = la.scale(4)
-        self.assertEqual(
-            res["created"], [m.worker_name(i) for i in range(1, 5)]
-        )
-        self.assertEqual(
-            k8s.names("Deployment"), [m.worker_name(i) for i in range(1, 5)]
-        )
-        # и после teardown во время bootstrap'а — тоже
+        self.assertEqual(res["created"], [])
+        self.assertEqual(res["deleted"], [m.worker_name(i) for i in (7, 6, 5)])
+        self.assertEqual(la.scale(5)["created"], [m.worker_name(5)])
+
+    def test_scale_works_after_teardown_during_bootstrap(self) -> None:
+        """Teardown посреди bootstrap не ломает следующий bootstrap и scale."""
+        # Регрессия Important #1: свой cancel у каждого запуска.
+        la, k8s, _, _ = make()
+        k8s.status_hook = ready_hook
         cancel = threading.Event()
         la._boot_cancel = cancel
         la.teardown()
         self.assertTrue(cancel.is_set())
-        self.assertEqual(
-            la.scale(2)["created"], ["rt-worker-001", "rt-worker-002"]
-        )
-        k8s.get_counts.clear()
         la.bootstrap()
         self.assertEqual(la.bootstrap_status()["phase"], "done")
+        self.assertEqual(
+            la.scale(2)["deleted"], [m.worker_name(i) for i in range(7, 2, -1)]
+        )
 
     def test_cancelled_maps_to_409(self) -> None:
         """Ошибки отображаются в HTTP-коды и текст сообщения."""
@@ -995,6 +1044,7 @@ class StatusTest(unittest.TestCase):
     def test_status(self) -> None:
         """Метод status собирает поды, worker'ов, шину, события и файлы."""
         la, k8s, r, _ = make()
+        add_bus(k8s, la.cfg)
         la.scale(2)
         k8s.objects[("Pod", "rt-worker-001-x")] = {
             "kind": "Pod",
@@ -1046,6 +1096,8 @@ class StatusTest(unittest.TestCase):
         )
         self.assertEqual(st["bus"], "ok")
         self.assertEqual(st["events"][0]["type"], "started")
+        self.assertEqual(st["events"][0]["seq"], 1)
+        self.assertEqual(st["events_seq"], 1)
         paths = {f["path"]: f for f in st["shared"]["files"]}
         self.assertEqual(paths["events.log"]["size"], 3)
         self.assertTrue(paths["workers"]["dir"])
@@ -1244,6 +1296,57 @@ class EventsTest(unittest.TestCase):
         self.assertEqual([e["n"] for e in buf.recent()], [4, 3, 2])
         self.assertEqual(buf.add("not json")["type"], "raw")
         self.assertEqual(buf.add(b"[1]")["type"], "raw")
+
+    def test_buffer_seq_monotonic(self) -> None:
+        """Seq растёт на 1 с каждым add и приходит в recent()."""
+        buf = launcher.EventBuffer()
+        seqs = [
+            buf.add(json.dumps({"type": "t", "n": i}))["seq"] for i in range(4)
+        ]
+        self.assertEqual(seqs, [1, 2, 3, 4])
+        self.assertEqual([e["seq"] for e in buf.recent()], [4, 3, 2, 1])
+        # seq из самого события не принимается: нумерует launcher
+        self.assertEqual(buf.add('{"type":"t","seq":100}')["seq"], 5)
+        self.assertEqual(buf.add("not json")["seq"], 6)
+
+    def test_buffer_seq_survives_eviction(self) -> None:
+        """Вытеснение из кольца не сбрасывает и не сдвигает нумерацию."""
+        buf = launcher.EventBuffer(maxlen=3)
+        for i in range(5):
+            buf.add(json.dumps({"type": "t", "n": i}))
+        self.assertEqual(
+            [(e["n"], e["seq"]) for e in buf.recent()],
+            [(4, 5), (3, 4), (2, 3)],
+        )
+        self.assertEqual(buf.add('{"type":"t"}')["seq"], 6)
+
+    def test_buffer_seq_threads(self) -> None:
+        """Параллельные add дают уникальные номера 1..N без пропусков."""
+        buf = launcher.EventBuffer(maxlen=1000)
+
+        def worker() -> None:
+            """Добавляет 100 событий."""
+            for _ in range(100):
+                buf.add('{"type":"t"}')
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        self.assertEqual(
+            sorted(e["seq"] for e in buf.recent()), list(range(1, 401))
+        )
+
+    def test_status_events_seq(self) -> None:
+        """status()["events_seq"] — последний seq, 0 без событий."""
+        la, _, _, _ = make()
+        self.assertEqual(la.status()["events_seq"], 0)
+        la.events.add('{"type":"pong"}')
+        la.events.add('{"type":"pong"}')
+        st = la.status()
+        self.assertEqual(st["events_seq"], 2)
+        self.assertEqual(st["events"][0]["seq"], 2)
 
     def test_subscriber_receives_and_reconnects(self) -> None:
         """run_subscriber переподключается и складывает события в буфер."""
