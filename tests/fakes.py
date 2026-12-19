@@ -194,3 +194,101 @@ class FakeRedis:
 
     def close(self):
         pass
+
+
+# --- Kubernetes -------------------------------------------------------------
+
+class FakeK8s:
+    """In-memory заменитель rt_demo.launcher.K8sOps.
+
+    Хранит объекты как dict по (kind, name), записывает вызовы в .calls,
+    create существующего -> K8sApiError(409), get/delete отсутствующего -> None/False.
+    `status_hook(kind, name, obj, n)` позволяет менять status при n-м get (имитация
+    готовности Deployment'а / завершения Job). `lingering[(kind, name)] = k` —
+    объект остаётся видимым ещё k вызовов get после delete.
+    """
+
+    def __init__(self, error_cls):
+        self.error_cls = error_cls
+        self.objects = {}
+        self.calls = []
+        self.get_counts = {}
+        self.status_hook = None
+        self.lingering = {}
+        self.fail_create = {}   # (kind, name) -> status, create бросает ошибку
+
+    @staticmethod
+    def _key(body):
+        return body["kind"], body["metadata"]["name"]
+
+    def create(self, body):
+        key = self._key(body)
+        self.calls.append(("create",) + key)
+        if key in self.fail_create:
+            raise self.error_cls(self.fail_create[key], "boom")
+        if key in self.objects:
+            raise self.error_cls(409, "AlreadyExists")
+        obj = dict(body)
+        obj.setdefault("status", {})
+        self.objects[key] = obj
+        return obj
+
+    def replace(self, body):
+        key = self._key(body)
+        self.calls.append(("replace",) + key)
+        if key not in self.objects:
+            raise self.error_cls(404, "NotFound")
+        self.objects[key] = dict(body, status=self.objects[key].get("status", {}))
+        return self.objects[key]
+
+    def patch(self, body):
+        key = self._key(body)
+        self.calls.append(("patch",) + key)
+        if key not in self.objects:
+            raise self.error_cls(404, "NotFound")
+        self.objects[key].update({k: v for k, v in body.items() if k != "status"})
+        return self.objects[key]
+
+    def get(self, kind, name):
+        key = (kind, name)
+        self.calls.append(("get",) + key)
+        n = self.get_counts[key] = self.get_counts.get(key, 0) + 1
+        if self.lingering.get(key, 0) > 0:
+            self.lingering[key] -= 1
+            return {"kind": kind, "metadata": {"name": name}, "status": {}}
+        obj = self.objects.get(key)
+        if obj is not None and self.status_hook:
+            self.status_hook(kind, name, obj, n)
+        return obj
+
+    def delete(self, kind, name):
+        key = (kind, name)
+        self.calls.append(("delete",) + key)
+        return self.objects.pop(key, None) is not None
+
+    def list(self, kind, selector=None):
+        self.calls.append(("list", kind, selector))
+        out = []
+        for (k, _name), obj in sorted(self.objects.items()):
+            if k == kind and _matches(obj.get("metadata", {}).get("labels", {}), selector):
+                out.append(obj)
+        return out
+
+    def names(self, kind):
+        return sorted(n for k, n in self.objects if k == kind)
+
+
+def _matches(labels, selector):
+    """Поддержка селекторов вида a=b,c!=d (как TEARDOWN_SELECTOR/WORKER_SELECTOR)."""
+    if not selector:
+        return True
+    for part in selector.split(","):
+        if "!=" in part:
+            k, v = part.split("!=", 1)
+            if labels.get(k) == v:
+                return False
+        else:
+            k, v = part.split("=", 1)
+            if labels.get(k) != v:
+                return False
+    return True
