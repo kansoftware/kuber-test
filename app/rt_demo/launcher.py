@@ -74,6 +74,10 @@ JOB_DONE_TIMEOUT = 300.0
 POLL_INTERVAL = 2.0
 # Сколько teardown ждёт остановки отменённого bootstrap'а.
 TEARDOWN_JOIN_TIMEOUT = 60.0
+# Сколько раз ensure() пробует replace, если API отвечает 409 Conflict
+# (объект изменили между GET и PUT); после последней попытки 409
+# пробрасывается.
+ENSURE_REPLACE_ATTEMPTS = 3
 
 WORKER_NAME_RE = re.compile(r"^rt-worker-(\d{3,})$")
 # Имя объекта Kubernetes (DNS-1123 subdomain).
@@ -236,16 +240,19 @@ SERVICE_KEEP_FIELDS = (
 def carry_over(body: JsonDict, current: JsonDict) -> JsonDict:
     """Готовит body к replace поверх существующего объекта current.
 
-    Возвращает копию body с metadata.resourceVersion из current, а для
-    Service — ещё и spec.clusterIP, clusterIPs, ipFamilies и
-    ipFamilyPolicy (если они есть в current). Остальное берётся из body
-    целиком, поэтому, например, лишние старые порты Service исчезают.
-    Исходные dict не меняются.
+    Возвращает копию body; для Service в неё переносятся из current
+    spec.clusterIP, clusterIPs, ipFamilies и ipFamilyPolicy (если они там
+    есть). Остальное берётся из body целиком, поэтому, например, лишние
+    старые порты Service исчезают. Исходные dict не меняются.
+
+    metadata.resourceVersion НЕ переносится (и удаляется, если он есть в
+    body): Deployment и Service допускают безусловное обновление
+    (AllowUnconditionalUpdate), а с resourceVersion PUT становится
+    условным и падает с 409 при любом изменении объекта между GET и PUT
+    (контроллер постоянно обновляет status Deployment'а).
     """
     out = copy.deepcopy(body)
-    rv = _meta(current).get("resourceVersion")
-    if rv:
-        out["metadata"]["resourceVersion"] = rv
+    out.get("metadata", {}).pop("resourceVersion", None)
     if body.get("kind") == "Service":
         cur_spec = current.get("spec") or {}
         spec = out.setdefault("spec", {})
@@ -434,9 +441,10 @@ class K8sClient(Protocol):
     def replace(self, body: JsonDict) -> JsonDict:
         """Заменяет существующий объект body (PUT).
 
-        body должен содержать актуальный metadata.resourceVersion (и
-        неизменяемые поля, например spec.clusterIP Service'а) — см.
-        :func:`carry_over`.
+        body передаётся без metadata.resourceVersion (безусловное
+        обновление), но с неизменяемыми полями, например spec.clusterIP
+        Service'а, — см. :func:`carry_over`. 409 — объект изменён
+        параллельно (только если resourceVersion всё же указан).
         """
 
     def get(self, kind: str, name: str) -> JsonDict | None:
@@ -511,8 +519,9 @@ class K8sOps:
     def replace(self, body: JsonDict) -> JsonDict:
         """Заменяет объект body (replace_namespaced_*, один PUT).
 
-        Поля, которые нужно взять из текущего объекта (resourceVersion,
-        clusterIP), подставляет вызывающий — :func:`carry_over`.
+        Поля, которые нужно взять из текущего объекта (clusterIP и др.
+        у Service), подставляет вызывающий — :func:`carry_over`;
+        resourceVersion не передаётся, поэтому обновление безусловное.
         """
         kind, name = body["kind"], body["metadata"]["name"]
         return self._json(
@@ -727,11 +736,13 @@ class Launcher:
         """Создаёт объект или заменяет существующий.
 
         create; при 409 — read-modify-replace: GET текущего объекта,
-        перенос resourceVersion (и clusterIP-полей Service'а, см.
-        :func:`carry_over`), replace. Объект приводится точно к body
-        (у Service, например, исчезают старые порты). Если объект исчез
-        между create и GET — повторный create. Возвращает "created" или
-        "replaced".
+        перенос clusterIP-полей Service'а (см. :func:`carry_over`;
+        resourceVersion не передаётся — обновление безусловное), replace.
+        Объект приводится точно к body (у Service, например, исчезают
+        старые порты). Если replace всё же ответил 409, GET и replace
+        повторяются, всего до ENSURE_REPLACE_ATTEMPTS попыток, затем 409
+        пробрасывается. Если объект исчез (GET вернул None) — create.
+        Возвращает "created" или "replaced".
         """
         try:
             self.k8s.create(body)
@@ -739,12 +750,27 @@ class Launcher:
         except K8sApiError as exc:
             if exc.status != 409:
                 raise
-        current = self.k8s.get(body["kind"], body["metadata"]["name"])
-        if current is None:
-            self.k8s.create(body)
-            return "created"
-        self.k8s.replace(carry_over(body, current))
-        return "replaced"
+        kind, name = body["kind"], body["metadata"]["name"]
+        for attempt in range(1, ENSURE_REPLACE_ATTEMPTS + 1):
+            current = self.k8s.get(kind, name)
+            if current is None:
+                self.k8s.create(body)
+                return "created"
+            try:
+                self.k8s.replace(carry_over(body, current))
+                return "replaced"
+            except K8sApiError as exc:
+                if exc.status != 409 or attempt == ENSURE_REPLACE_ATTEMPTS:
+                    raise
+                log.info(
+                    "%s %s: 409 при replace, попытка %d из %d",
+                    kind,
+                    name,
+                    attempt + 1,
+                    ENSURE_REPLACE_ATTEMPTS,
+                )
+        # Недостижимо: последняя попытка возвращает или бросает.
+        raise AssertionError("ensure: попытки replace исчерпаны")
 
     # --- ожидания
     @staticmethod

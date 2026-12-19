@@ -359,10 +359,13 @@ ServiceAccount `rt-launcher`) при старте процесса (bootstrap):
 
 Существующие объекты не дублируются: если объект уже есть (`409 Conflict`),
 launcher читает текущий объект и заменяет его (replace) новым манифестом
-(read-modify-replace). Из текущего объекта переносятся только
-`metadata.resourceVersion`, а у Service ещё `spec.clusterIP`, `clusterIPs`,
-`ipFamilies` и `ipFamilyPolicy`; всё остальное, в том числе список портов Service, становится
-точно таким, как в манифесте. Bootstrap создаёт недостающих worker'ов 1..`TOTAL_WORKERS` и **не
+(read-modify-replace). Из текущего объекта переносятся только поля Service
+`spec.clusterIP`, `clusterIPs`, `ipFamilies` и `ipFamilyPolicy`; всё остальное,
+в том числе список портов Service, становится точно таким, как в манифесте.
+`resourceVersion` не передаётся: замена безусловная, поэтому постоянные
+обновления status Deployment'а контроллером (рестарты pod'ов) не дают
+`409 Conflict`. Если `409` всё же пришёл, чтение и замена повторяются, всего
+до 3 попыток. Bootstrap создаёт недостающих worker'ов 1..`TOTAL_WORKERS` и **не
 удаляет** лишних. Ход bootstrap виден в `GET /api/status` → `bootstrap.phase`:
 `starting` → `redis` → `bus-init` → `workers` → `done` (или `error` /
 `cancelled`).

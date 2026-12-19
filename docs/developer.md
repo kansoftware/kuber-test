@@ -340,7 +340,7 @@ Any]`), которые строят манифесты объектов, соз�
 |--------|--------|
 | Исключения | `K8sApiError(status, reason)`, `BadRequestError(ValueError)`, `ForbiddenError(Exception)`, `NotFoundError(LookupError)`, `ConflictError(RuntimeError)`, `CancelledError(RuntimeError)`; `ERROR_STATUS`, `http_status()`, `error_message()` |
 | CSRF | `CSRF_HEADER = "X-RT-Demo"`, `CSRF_VALUE = "1"`, `SAFE_METHODS = {GET, HEAD, OPTIONS}`; `csrf_error(method, header)` — чистая функция: текст ошибки 403 или `None` ([раздел 7](#7-http-api-launcherа)) |
-| Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=MAX_WORKERS)` (int или строка ASCII-цифр, пробелы по краям допускаются, не bool, 0..200; любая ошибка — только `BadRequestError`, например для `'²'`, `'٣'`, `'-1'`, `'1e3'`), `carry_over(body, current)` (копия body с `resourceVersion` текущего объекта, у Service ещё `clusterIP`, `clusterIPs`, `ipFamilies`, `ipFamilyPolicy` — `SERVICE_KEEP_FIELDS`), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
+| Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=MAX_WORKERS)` (int или строка ASCII-цифр, пробелы по краям допускаются, не bool, 0..200; любая ошибка — только `BadRequestError`, например для `'²'`, `'٣'`, `'-1'`, `'1e3'`), `carry_over(body, current)` (копия body без `metadata.resourceVersion` — замена безусловная; у Service из текущего объекта переносятся `clusterIP`, `clusterIPs`, `ipFamilies`, `ipFamilyPolicy` — `SERVICE_KEEP_FIELDS`), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
 | Kubernetes | `K8sClient` (Protocol: `create`, `replace`, `get`, `delete`, `list`; `replace` — один PUT, без внутреннего GET); `K8sOps` — реализация поверх `kubernetes.client` для kind `Deployment`, `Service`, `Job`, `Pod` (таблица `_KINDS` → методы `<verb>_namespaced_<kind>`); `make_k8s(cfg)` — in-cluster config |
 | Общая папка | `SharedCache(base, lister=list_shared, clock=time.monotonic, interval=3.0, stale_after=10.0)`: `start(stop)` запускает один daemon-поток `shared-cache`, который раз в `SHARED_REFRESH_SEC = 3` с вызывает `refresh()`; `snapshot()` только читает кэш и никогда не обращается к ФС ([раздел 8.1](#81-launcher)) |
 | События | `EventBuffer` — потокобезопасная `deque(maxlen=50)`, `recent()` возвращает события, новые первыми; не-JSON сохраняется как `{"type":"raw","data":…}`. `run_subscriber(redis_factory, events, stop)` — `SUBSCRIBE rt:events` с экспоненциальной паузой 1→30 с при ошибках |
@@ -352,11 +352,14 @@ Any]`), которые строят манифесты объектов, соз�
 
 - `redis()` — один кэшированный клиент (создаётся под `_redis_lock`).
 - `ensure(body)`: `create`; при `409` для всех kind — read-modify-replace:
-  `get` текущего объекта, `carry_over` (перенос `resourceVersion`, у Service ещё
-  `clusterIP`, `clusterIPs`, `ipFamilies`, `ipFamilyPolicy`), `replace`. Объект приводится точно
-  к манифесту (у Service исчезают порты, которых нет в манифесте). Если объект
-  пропал между `409` и `get`, выполняется повторный `create`. Возвращает
-  `"created"` или `"replaced"`.
+  `get` текущего объекта, `carry_over` (у Service перенос `clusterIP`,
+  `clusterIPs`, `ipFamilies`, `ipFamilyPolicy`; `resourceVersion` не передаётся —
+  безусловная замена, Deployment и Service это допускают), `replace`. Объект
+  приводится точно к манифесту (у Service исчезают порты, которых нет в
+  манифесте). Если `replace` всё же ответил `409`, `get` и `replace`
+  повторяются, всего до `ENSURE_REPLACE_ATTEMPTS` (3) попыток, затем `409`
+  пробрасывается. Если объект пропал (`get` вернул `None`), выполняется
+  повторный `create`. Возвращает `"created"` или `"replaced"`.
 - `_wait`, `wait_deployment_ready` (`readyReplicas ≥ 1`, 180 с), `wait_gone`
   (60 с), `wait_job` (`succeeded ≥ 1`; ошибка при условии `Failed=True` или
   `failed > backoffLimit`; 300 с). Опрос каждые `poll_interval` (2 с), время
@@ -756,8 +759,10 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
     `get` после `delete`. `create_hook(body)` вызывается в начале каждого
     `create` (так тест приостанавливает bootstrap между `ensure()`).
     Как настоящий API, `FakeK8s` назначает `resourceVersion` и `clusterIP`/
-    `clusterIPs` Service'а; `replace` с устаревшим `resourceVersion` даёт
-    `409`, Service без `resourceVersion` или с изменённым `clusterIP` — `422`.
+    `clusterIPs` Service'а; `replace` с устаревшим `resourceVersion` в body даёт
+    `409` (без `resourceVersion` — безусловная замена), Service с изменённым
+    `clusterIP` — `422`. `conflict_replace = n` — следующие `n` вызовов
+    `replace` отвечают `409` (гонка с контроллером).
     `names(kind)` возвращает имена объектов.
 - Время в тестах launcher'а и bus_init подменяется `FakeClock` (внедряемые
   `sleep`/`clock`), поэтому ожидания по 180–300 с проходят мгновенно.
@@ -775,7 +780,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `/healthz`, HTML `/` |
 
 `test_launcher.py` проверяет также `csrf_error`, `carry_over` и
-read-modify-replace в `ensure`, `SharedCache` (snapshot не трогает ФС, зависший
+read-modify-replace в `ensure` (включая повтор при `409` на replace), `SharedCache` (snapshot не трогает ФС, зависший
 lister не плодит потоки, устаревание через 10 с) и ожидание bootstrap в
 `teardown` (включая `409` по таймауту). `make_k8s` (kubernetes) unit-тестами
 не покрыт; он проверяется на кластере (чек-лист из
@@ -958,7 +963,9 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
 - **Replace Service.** При `409` Service заменяется целиком (PUT), а не
   patch'ем: иначе strategic-merge сохранял бы порты, которых уже нет в
   манифесте. Поля, назначенные сервером (`clusterIP`, `clusterIPs`,
-  `ipFamilies`, `ipFamilyPolicy`), и `resourceVersion` переносятся из текущего объекта (`carry_over`); поля,
+  `ipFamilies`, `ipFamilyPolicy`) переносятся из текущего объекта
+  (`carry_over`); `resourceVersion` не передаётся (безусловная замена: с ним
+  любое обновление status контроллером между GET и PUT давало бы `409`); поля,
   которые сервер заполняет по умолчанию (например, `sessionAffinity`), он
   заполнит снова.
 - **Нет авторизации и TLS в API.** Любой, кто видит NodePort 10080 (или

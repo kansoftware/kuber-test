@@ -8,6 +8,7 @@ delete_pod, broadcast, teardown, bootstrap и его отмена, status),
 и RecordingApi, Redis — FakeRedis, время — FakeClock.
 """
 
+import copy
 import json
 import logging
 import os
@@ -57,6 +58,15 @@ def join_bootstrap(la: launcher.Launcher) -> None:
     thread = la._boot_thread
     assert thread is not None, "bootstrap-поток не запускался"
     thread.join(5)
+
+
+def carry_ip(body: JsonDict, ip: str | None) -> JsonDict:
+    """Ожидаемый объект после replace: body и (для Service) clusterIP."""
+    out = copy.deepcopy(body)
+    if ip is not None:
+        out["spec"]["clusterIP"] = ip
+        out["spec"]["clusterIPs"] = [ip]
+    return out
 
 
 def make(
@@ -203,8 +213,9 @@ class EnsureTest(unittest.TestCase):
     def test_service_replaced_keeps_cluster_ip(self) -> None:
         """Service заменяется целиком: старые порты исчезают (M5).
 
-        clusterIP (неизменяемое поле) и resourceVersion переносятся из
-        текущего объекта, иначе API отверг бы replace.
+        clusterIP (неизменяемое поле) переносится из текущего объекта,
+        иначе API отверг бы replace; resourceVersion не передаётся
+        (безусловное обновление).
         """
         la, k8s, _, _ = make()
         body = m.redis_service(la.cfg)
@@ -229,7 +240,7 @@ class EnsureTest(unittest.TestCase):
         self.assertEqual(cm.exception.status, 422)
 
     def test_carry_over(self) -> None:
-        """carry_over переносит resourceVersion и IP-поля Service."""
+        """carry_over переносит IP-поля Service, но не resourceVersion."""
         current = {
             "kind": "Service",
             "metadata": {"name": "s", "resourceVersion": "7"},
@@ -247,7 +258,7 @@ class EnsureTest(unittest.TestCase):
             "spec": {"ports": [{"port": 2}]},
         }
         out = launcher.carry_over(body, current)
-        self.assertEqual(out["metadata"]["resourceVersion"], "7")
+        self.assertNotIn("resourceVersion", out["metadata"])
         self.assertEqual(
             out["spec"],
             {
@@ -267,7 +278,89 @@ class EnsureTest(unittest.TestCase):
             },
         )
         self.assertEqual(dep["spec"], {})
-        self.assertEqual(dep["metadata"]["resourceVersion"], "3")
+        self.assertNotIn("resourceVersion", dep["metadata"])
+        # resourceVersion из самого body тоже отбрасывается.
+        stale = launcher.carry_over(
+            {
+                "kind": "Deployment",
+                "metadata": {"name": "d", "resourceVersion": "1"},
+            },
+            {"metadata": {"resourceVersion": "3"}},
+        )
+        self.assertNotIn("resourceVersion", stale["metadata"])
+
+    def test_replace_conflict_retried(self) -> None:
+        """409 на первых replace -> повторный GET и replace, успех.
+
+        Итог совпадает с body, у Service сохраняется clusterIP.
+        """
+        for body_fn in (m.redis_deployment, m.redis_service):
+            with self.subTest(kind=body_fn.__name__):
+                la, k8s, _, _ = make()
+                body = body_fn(la.cfg)
+                la.ensure(body)
+                key = (body["kind"], body["metadata"]["name"])
+                ip = k8s.objects[key].get("spec", {}).get("clusterIP")
+                k8s.conflict_replace = launcher.ENSURE_REPLACE_ATTEMPTS - 1
+                k8s.calls.clear()
+                self.assertEqual(la.ensure(body), "replaced")
+                replaces = [c for c in k8s.calls if c[0] == "replace"]
+                self.assertEqual(
+                    len(replaces), launcher.ENSURE_REPLACE_ATTEMPTS
+                )
+                obj = k8s.objects[key]
+                self.assertEqual(obj["spec"].get("clusterIP"), ip)
+                expected = carry_ip(body, ip)
+                self.assertEqual(obj["spec"], expected["spec"])
+                self.assertEqual(
+                    obj["metadata"]["labels"], body["metadata"]["labels"]
+                )
+
+    def test_replace_conflict_exhausted(self) -> None:
+        """409 на всех попытках -> K8sApiError(409) после 3 replace."""
+        self.assertEqual(launcher.ENSURE_REPLACE_ATTEMPTS, 3)
+        la, k8s, _, _ = make()
+        body = m.redis_deployment(la.cfg)
+        la.ensure(body)
+        k8s.conflict_replace = 100
+        k8s.calls.clear()
+        with self.assertRaises(launcher.K8sApiError) as cm:
+            la.ensure(body)
+        self.assertEqual(cm.exception.status, 409)
+        self.assertEqual([c[0] for c in k8s.calls].count("replace"), 3)
+
+    def test_replace_conflict_then_vanished(self) -> None:
+        """409 на replace, затем объект исчез -> create."""
+        la, k8s, _, _ = make()
+        body = m.redis_deployment(la.cfg)
+        la.ensure(body)
+        key = ("Deployment", m.REDIS_NAME)
+        k8s.conflict_replace = 1
+        real_replace = k8s.replace
+
+        def replace_then_delete(b: JsonDict) -> JsonDict:
+            """Отвечает 409 и удаляет объект (гонка с удалением)."""
+            try:
+                return real_replace(b)
+            finally:
+                k8s.objects.pop(key, None)
+
+        with mock.patch.object(k8s, "replace", replace_then_delete):
+            self.assertEqual(la.ensure(body), "created")
+        self.assertIn(key, k8s.objects)
+
+    def test_fake_conditional_replace(self) -> None:
+        """Фейк, как API: rv в body — условное обновление, без rv — нет."""
+        la, k8s, _, _ = make()
+        body = m.redis_deployment(la.cfg)
+        la.ensure(body)
+        stale = dict(
+            body, metadata=dict(body["metadata"], resourceVersion="0")
+        )
+        with self.assertRaises(launcher.K8sApiError) as cm:
+            k8s.replace(stale)
+        self.assertEqual(cm.exception.status, 409)
+        k8s.replace(body)  # без resourceVersion — безусловно
 
     def test_recreate_if_deleted_meanwhile(self) -> None:
         """409, но объект исчез до чтения -> повторный create."""

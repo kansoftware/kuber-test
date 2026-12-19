@@ -13,7 +13,9 @@ pubsub(). Структурно совместим с протоколом ``rt_d
 ``FakeK8s`` — замена ``rt_demo.launcher.K8sOps`` (протокол
 ``rt_demo.launcher.K8sClient``): хранит объекты в словаре и записывает
 все вызовы в ``.calls``. Как настоящий API, назначает resourceVersion
-и clusterIP Service'а и отвергает replace Service без них.
+и clusterIP Service'а, отвергает replace с устаревшим resourceVersion
+(409) или изменённым clusterIP (422); replace без resourceVersion —
+безусловный.
 """
 
 import collections
@@ -338,6 +340,8 @@ class FakeK8s:
         # (kind, name) -> HTTP-статус: create бросает ошибку с этим статусом.
         self.fail_create: dict[ObjKey, int] = {}
         self.create_hook: Callable[[JsonDict], object] | None = None
+        # Сколько следующих replace ответят 409 Conflict.
+        self.conflict_replace = 0
         # Счётчики resourceVersion и выданных clusterIP.
         self._rv = 0
         self._ip = 0
@@ -378,17 +382,22 @@ class FakeK8s:
     def replace(self, body: JsonDict) -> JsonDict:
         """Заменяет объект целиком, сохраняя status.
 
-        Как API: 404 — объекта нет; 409 — resourceVersion не совпадает;
-        422 — у Service нет resourceVersion или изменён clusterIP.
+        Как API: 404 — объекта нет; 409 — resourceVersion в body не
+        совпадает с текущим (без resourceVersion обновление безусловное,
+        как у Deployment и Service с AllowUnconditionalUpdate); 422 — у
+        Service изменён clusterIP. Пока conflict_replace > 0, каждый
+        вызов отвечает 409 (имитация гонки с контроллером) и уменьшает
+        счётчик.
         """
         key = self._key(body)
         self.calls.append(("replace", *key))
         current = self.objects.get(key)
         if current is None:
             raise self.error_cls(404, "NotFound")
+        if self.conflict_replace > 0:
+            self.conflict_replace -= 1
+            raise self.error_cls(409, "Conflict")
         rv = body["metadata"].get("resourceVersion")
-        if rv is None and body["kind"] == "Service":
-            raise self.error_cls(422, "resourceVersion must be specified")
         if rv is not None and rv != current["metadata"]["resourceVersion"]:
             raise self.error_cls(409, "Conflict")
         if body["kind"] == "Service" and (body.get("spec") or {}).get(
