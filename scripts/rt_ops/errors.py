@@ -2,7 +2,19 @@
 
 cli.run перехватывает :class:`OpsError`, печатает ``ОШИБКА: <message>``
 в stderr и возвращает ``code`` (как ``die`` и ``exit N`` в bash).
+:class:`CommandFailedError` — команда, которая в bash обрывала скрипт по
+``set -e``: cli.run молча возвращает её код (свой вывод она уже
+напечатала).
 """
+
+
+class CommandFailedError(Exception):
+    """Внешняя команда завершилась с ошибкой: выход с её кодом."""
+
+    def __init__(self, code: int) -> None:
+        """Запоминает код выхода команды."""
+        super().__init__(f"команда завершилась с кодом {code}")
+        self.code = code
 
 
 class OpsError(Exception):

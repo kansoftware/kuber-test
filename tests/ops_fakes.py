@@ -20,6 +20,17 @@ JSON в ``$STATE``) и обработчики, сопоставляющие за
 Дополнительно (нет в stub-тесте): ``launcher_down`` — launcher не
 отвечает ни на что; ``namespace`` — False, если namespace нет.
 
+Для deploy: ``fail`` — {префикс команды: код} (``"version"``,
+``"rollout status"``, ``"apply -f -"`` …), такая команда завершается
+с этим кодом; ``ns_phase`` — фаза namespace (по умолчанию Active);
+``pv_phase`` — фаза PV rt-shared-pv (None — PV нет); ``job_at`` —
+время часов, с которого есть Job bus-initializer (None — нет, пока
+удачный POST /api/bootstrap его не создаст); ``job_done_at`` — время
+завершения Job (None — не завершается); ``job_failed`` — Job Failed;
+``bootstrap_code`` — HTTP-код POST /api/bootstrap (по умолчанию 202).
+``kubectl wait`` без результата сдвигает часы на свой ``--timeout``.
+Изменяющий запрос без ``X-RT-Demo: 1`` получает 403, как у launcher'а.
+
 :class:`FakeTcp` — замена фейкового ``nc``; :func:`make_runtime` —
 Runtime на StringIO и фейках; :class:`FakeClock` — из :mod:`fakes`.
 """
@@ -124,6 +135,10 @@ class FakeCluster:
         self.requests: list[tuple[str, str, dict[str, str], str | None]]
         self.requests = []
         self.commands: list[list[str]] = []
+        # stdin каждой команды (параллельно commands) и время каждого
+        # HTTP-запроса по часам (параллельно requests).
+        self.stdins: list[str | None] = []
+        self.request_times: list[float] = []
         # Куда пишет команда с capture=False (задаёт make_runtime).
         self.stdout: TextIO = io.StringIO()
         self.stderr: TextIO = io.StringIO()
@@ -246,9 +261,15 @@ class FakeCluster:
             body = self._status()
         elif method == "POST" and path == "/api/bootstrap":
             st["bootstrap_calls"] = st.get("bootstrap_calls", 0) + 1
+            code = st.get("bootstrap_code", 202)
+            if code >= 300:
+                err = {"error": "bootstrap уже выполняется"}
+                return HttpResult(code, json.dumps(err, ensure_ascii=False))
             if st.get("bootstrap_works", True):
                 self._ready()
-            code, body = 202, {"started": True}
+                if st.get("job_at", 0) is None:  # launcher создаёт Job
+                    st["job_at"] = self.clock.monotonic()
+            body = {"started": True}
         elif method == "POST" and path == "/api/workers":
             n = data["count"]
             if not st["redis_ready"] and n > st["deps"]:
@@ -282,6 +303,12 @@ class FakeCluster:
         """Transport: запрос к launcher'у (путь берётся из URL)."""
         path = urlsplit(url).path or "/"
         self.requests.append((method, path, dict(headers), body))
+        self.request_times.append(self.clock.monotonic())
+        if self.st.get("launcher_down"):
+            return HttpResult(None, "")
+        if method != "GET" and headers.get("X-RT-Demo") != "1":
+            err = {"error": "нужен заголовок X-RT-Demo: 1"}
+            return HttpResult(403, json.dumps(err, ensure_ascii=False))
         data = json.loads(body) if body else None
         return self._handle(method, path, data)
 
@@ -291,10 +318,35 @@ class FakeCluster:
 
     # --- kubectl -----------------------------------------------------------
 
+    def _job(self, a: list[str]) -> Completed:
+        """Job bus-initializer: get, jsonpath Failed и kubectl wait."""
+        st = self.st
+        now = self.clock.monotonic()
+        job_at = st.get("job_at", 0)
+        exists = job_at is not None and now >= job_at
+        not_found = 'Error from server (NotFound): "bus-initializer"\n'
+        if a[0] == "wait":
+            done_at = st.get("job_done_at", 0)
+            if exists and done_at is not None and now >= done_at:
+                return Completed(0, "job.batch/bus-initializer met\n", "")
+            # wait без результата длится свой --timeout.
+            for arg in a:
+                if arg.startswith("--timeout="):
+                    self.clock.sleep(float(arg.split("=", 1)[1].rstrip("s")))
+            return Completed(1, "", "error: timed out waiting\n")
+        if not exists:
+            return Completed(1, "", not_found)
+        if "jsonpath" in " ".join(a):
+            return Completed(0, "True" if st.get("job_failed") else "", "")
+        return Completed(0, "bus-initializer   0/1   5s\n", "")
+
     def _kubectl(self, a: list[str]) -> Completed:
         """Ответ фейкового kubectl на аргументы a (без ``-n rt-system``)."""
         st = self.st
         s = " ".join(a)
+        for prefix, rc in st.get("fail", {}).items():
+            if s.startswith(prefix):
+                return Completed(rc, "", f"[stub kubectl] {s}: ошибка\n")
         if a[:1] == ["logs"]:
             if st.get("logs_fail"):
                 err = 'error: deployments.apps "rt-launcher" not found\n'
@@ -339,7 +391,18 @@ class FakeCluster:
             return Completed(0, "", "")  # teardown: pod'ов не осталось
         if s.startswith(("get namespace", "get ns")):
             ok = st.get("namespace", True)
-            return Completed(0 if ok else 1, "", "")
+            phase = st.get("ns_phase", "Active") if "jsonpath" in s else ""
+            return Completed(0 if ok else 1, phase if ok else "", "")
+        if s.startswith("get pv rt-shared-pv"):
+            pv = st.get("pv_phase")
+            if pv is None:
+                err = 'Error from server (NotFound): "rt-shared-pv"\n'
+                return Completed(1, "", err)
+            return Completed(0, pv, "")
+        if s.startswith(("get job bus-initializer", "wait ")):
+            return self._job(a)
+        if a[:1] == ["apply"]:
+            return Completed(0, "[stub kubectl] applied\n", "")
         if s.startswith("delete"):
             return Completed(0, "", "")
         return Completed(0, "[stub kubectl] " + s + "\n", "")
@@ -359,6 +422,7 @@ class FakeCluster:
         """
         argv = list(argv)
         self.commands.append(argv)
+        self.stdins.append(stdin_text)
         if argv[:1] != ["kubectl"]:
             res = Completed(RC_NOT_FOUND, "", f"{argv[0]}: not found\n")
         else:

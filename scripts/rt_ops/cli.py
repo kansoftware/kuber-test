@@ -9,7 +9,8 @@
 import sys
 from collections.abc import Callable, Sequence
 
-from rt_ops.errors import OpsError, UsageError
+from rt_ops import deploy
+from rt_ops.errors import CommandFailedError, OpsError, UsageError
 from rt_ops.runtime import Runtime
 
 # Обработчик подкоманды: (аргументы после имени, runtime) -> код выхода.
@@ -35,7 +36,7 @@ def _not_ported(name: str) -> Handler:
 
 
 COMMANDS: dict[str, Handler] = {
-    "deploy": _not_ported("deploy"),
+    "deploy": deploy.run,
     "demo": _not_ported("demo"),
     "teardown": _not_ported("teardown"),
 }
@@ -69,6 +70,10 @@ def run(argv: Sequence[str], rt: Runtime) -> int:
     except OpsError as exc:
         rt.stdout.flush()
         rt.stderr.write(f"ОШИБКА: {exc.message}\n")
+        rt.stderr.flush()
+        return exc.code
+    except CommandFailedError as exc:
+        rt.stdout.flush()
         rt.stderr.flush()
         return exc.code
     except KeyboardInterrupt:
