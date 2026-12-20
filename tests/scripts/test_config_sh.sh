@@ -70,6 +70,8 @@ echo "производные значения"
 run derived "$WORK/full.env" 'echo "$NFS_SERVER|$LAUNCHER_HOST|$NODE_IP|$NODES"'
 expect "выведены из CONTROL_IP, WORKER1_IP, WORKER*_HOST" \
     '[ "$(out derived)" = "10.99.0.1|10.99.0.1|10.99.0.2|cfgtest-w1 cfgtest-w2" ]'
+run derived_envip "$WORK/full.env" 'echo "$NFS_SERVER|$LAUNCHER_HOST"' CONTROL_IP=10.55.0.1
+expect "CONTROL_IP только в env (в файле другой) — NFS_SERVER из env" '[ "$(out derived_envip)" = "10.55.0.1|10.55.0.1" ]'
 run derived_env "$WORK/full.env" 'echo "$NFS_SERVER|$LAUNCHER_HOST|$NODE_IP|$NODES"' \
     NFS_SERVER=nfs-box LAUNCHER_HOST=10.77.0.1 NODE_IP=10.77.0.2 NODES=solo
 expect "явно заданные в env производные не перезаписаны" '[ "$(out derived_env)" = "nfs-box|10.77.0.1|10.77.0.2|solo" ]'
@@ -88,12 +90,13 @@ run missing "$WORK/nope.env" 'rt_require CONTROL_IP SSH_USER; echo дошли'
 expect "rt_require: exit 1" '[ $RC -eq 1 ]'
 expect "rt_require: не дошли дальше" '! has missing "дошли"'
 expect "rt_require: имя переменной и путь" 'has missing "ОШИБКА: не задано CONTROL_IP (файл $WORK/nope.env не найден)"'
-expect "rt_require: подсказка" 'has missing "скопируйте cluster.env.example в cluster.env"'
+expect "rt_require: подсказка с командой cp" \
+    'has missing "; скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)"'
 run envonly "$WORK/nope.env" 'rt_require CONTROL_IP; echo "ok $CONTROL_IP"' CONTROL_IP=10.66.0.1
 expect "значение только из env, файла нет: exit 0" '[ $RC -eq 0 ] && [ "$(out envonly)" = "ok 10.66.0.1" ]'
 run nokey "$WORK/noworkers.env" 'rt_require CONTROL_HOST WORKER1_IP'
-expect "ключа нет в файле: exit 1 и «в <путь> нет»" \
-    '[ $RC -eq 1 ] && has nokey "ОШИБКА: не задано WORKER1_IP (в $WORK/noworkers.env нет WORKER1_IP)"'
+expect "ключа нет в файле: exit 1 и «в <путь> нет» с командой cp" \
+    '[ $RC -eq 1 ] && has nokey "ОШИБКА: не задано WORKER1_IP (в $WORK/noworkers.env нет WORKER1_IP); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)"'
 
 echo "rt_validate"
 run valid "$WORK/full.env" 'rt_validate; echo valid'

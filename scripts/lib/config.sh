@@ -11,7 +11,8 @@
 # подключающего скрипта (в том числе его ROOT). Безопасно под set -euo pipefail.
 
 # Корень репозитория — от расположения этого файла (scripts/lib/../..).
-_RT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# CDPATH= — чтобы cd не искал каталог по CDPATH и ничего не печатал.
+_RT_ROOT="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." >/dev/null && pwd)"
 
 # Ключи файла и производные (выводятся из ключей, если не заданы явно).
 _RT_KEYS=(CONTROL_HOST CONTROL_IP WORKER1_HOST WORKER1_IP WORKER2_HOST WORKER2_IP
@@ -62,9 +63,9 @@ rt_require() {
     for _rt_k in "$@"; do
         [ -z "${!_rt_k:-}" ] || continue
         if [ "$_rt_config_found" = "1" ]; then
-            echo "ОШИБКА: не задано $_rt_k (в $_rt_file нет $_rt_k); скопируйте cluster.env.example в cluster.env" >&2
+            echo "ОШИБКА: не задано $_rt_k (в $_rt_file нет $_rt_k); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)" >&2
         else
-            echo "ОШИБКА: не задано $_rt_k (файл $_rt_file не найден); скопируйте cluster.env.example в cluster.env" >&2
+            echo "ОШИБКА: не задано $_rt_k (файл $_rt_file не найден); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)" >&2
         fi
         _rt_bad=1
     done
