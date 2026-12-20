@@ -393,7 +393,7 @@ curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"p
 | Лаунчер в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`; проверьте RBAC и env |
 | Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` (увеличение) → 409 «шина не развёрнута», broadcast → 503 «шина недоступна… Если шина не развёрнута, выполните POST /api/bootstrap» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/bootstrap`. `demo.sh` предлагает это сам |
 | `demo.sh` завершился с кодом 1 | в конце вывода есть строка `Проверок: N, ошибок: M` и список `✗`; разберите шаги, отмеченные `✗` |
-| `ОШИБКА: … должно быть целым числом секунд, получено '…'` | таймаут скрипта задан не целым числом (например, `2*60`); укажите `120` |
+| `ОШИБКА: … должно быть целым числом секунд, получено '…'` (у `TEARDOWN_RETRIES` — `… должно быть целым числом, получено '…'`) | таймаут или число попыток задано не целым числом (например, `2*60`); укажите `120` |
 | `ОШИБКА: python3 не найден в PATH (нужен Python >= 3.11)` | `deploy.sh`, `demo.sh` и `teardown.sh` работают через `python3` 3.11+; установите его |
 | Нужны логи лаунчера после teardown | `teardown.sh` сохраняет их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` |
 | В `events.log` NUL-байты или пропавшие строки | так было до блокировки записей (`fcntl.lockf`). Старый файл можно очистить: `sudo truncate -s0 <NFS_PATH>/events.log` (bus-initializer его только дописывает) |

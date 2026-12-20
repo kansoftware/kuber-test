@@ -712,6 +712,16 @@ class TemplateTest(DeployCase):
         self.assertEqual(code, 1)
         self.assertEqual(self.err(rt), self.BAD)
 
+    def test_non_utf8_template(self) -> None:
+        """Шаблон не в UTF-8 — та же ОШИБКА, а не traceback."""
+        (self.k8s / "10-shared-storage.yaml").write_bytes(
+            self.GOOD.encode("utf-8") + b"# \xff\n"
+        )
+        c = self.cluster()
+        code, rt = self.run_deploy(c)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.err(rt), self.BAD)
+
     def test_placeholder_in_comment_ok(self) -> None:
         """__NFS_* в комментариях (в т. ч. с отступом) допустимы."""
         self.set_template(

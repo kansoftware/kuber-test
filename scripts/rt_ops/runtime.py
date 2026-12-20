@@ -131,14 +131,17 @@ class SubprocessRunner:
     ) -> Completed:
         """Запускает команду; не найдена — 127, не исполняется — 126.
 
-        Таймаут — 124.
+        Таймаут — 124; убита сигналом N — 128+N, как в shell. Вывод
+        декодируется как UTF-8 с заменой недопустимых байтов на U+FFFD:
+        вывод kubectl (логи, имена файлов) — произвольные байты.
         """
         try:
             res = subprocess.run(
                 list(argv),
                 input=stdin_text,
                 capture_output=capture,
-                text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
                 check=False,
             )
@@ -148,7 +151,10 @@ class SubprocessRunner:
             return Completed(RC_NOT_EXECUTABLE, "", f"{exc}\n")
         except subprocess.TimeoutExpired:
             return Completed(RC_TIMEOUT, "", "")
-        return Completed(res.returncode, res.stdout or "", res.stderr or "")
+        rc = res.returncode
+        if rc < 0:
+            rc = 128 - rc
+        return Completed(rc, res.stdout or "", res.stderr or "")
 
     def which(self, name: str) -> bool:
         """Ищет команду через shutil.which."""

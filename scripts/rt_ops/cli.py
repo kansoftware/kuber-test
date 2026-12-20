@@ -3,9 +3,11 @@
 :func:`run` выбирает подкоманду по первому аргументу и передаёт ей
 остальные. Коды выхода: код обработчика; ``OpsError`` — его code
 (``ОШИБКА: …`` в stderr); Ctrl+C — 130; нет подкоманды или она
-неизвестна — 2. :func:`main` запускает run с :meth:`Runtime.real`.
+неизвестна — 2; закрытый stdout (BrokenPipeError) — 141.
+:func:`main` запускает run с :meth:`Runtime.real`.
 """
 
+import os
 import sys
 from collections.abc import Sequence
 
@@ -13,6 +15,9 @@ from rt_ops import demo, deploy, teardown
 from rt_ops.errors import UsageError
 from rt_ops.handler import Handler, run_guarded
 from rt_ops.runtime import Runtime
+
+# Код выхода при закрытом stdout: 128 + SIGPIPE(13), как в shell.
+RC_SIGPIPE = 141
 
 USAGE = """\
 Использование: rt-ops.py <подкоманда> [аргументы]
@@ -61,5 +66,19 @@ def run(argv: Sequence[str], rt: Runtime) -> int:
 
 
 def main() -> None:
-    """Точка входа процесса: run(sys.argv[1:]) и выход с его кодом."""
-    sys.exit(run(sys.argv[1:], Runtime.real()))
+    """Точка входа процесса: run(sys.argv[1:]) и выход с его кодом.
+
+    Читатель stdout закрыл канал (``demo.sh --help | head -c1``) — тихий
+    выход с кодом 141 (128+SIGPIPE), как у shell-скрипта, убитого
+    SIGPIPE: stdout перенаправляется в /dev/null, чтобы финальный flush
+    интерпретатора не напечатал traceback.
+    """
+    try:
+        code = run(sys.argv[1:], Runtime.real())
+        sys.stdout.flush()
+    except BrokenPipeError:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+        os.close(devnull)
+        code = RC_SIGPIPE
+    sys.exit(code)

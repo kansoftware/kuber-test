@@ -63,6 +63,26 @@ class RtOpsEntryTest(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(res.stdout.strip(), "")
 
+    def test_broken_pipe_is_quiet_141(self) -> None:
+        """Закрытый stdout (``| head -c1``) — код 141 без traceback."""
+        r, w = os.pipe()
+        os.close(r)
+        try:
+            res = subprocess.run(
+                [sys.executable, "-E", RT_OPS, "--help"],
+                cwd="/",
+                env={"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                stdout=w,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        finally:
+            os.close(w)
+        self.assertEqual(res.returncode, 141, res.stderr)
+        self.assertEqual(res.stderr, "")
+
 
 SCRIPTS = os.path.join(REPO, "scripts")
 WRAPPERS = ("demo", "deploy", "teardown")

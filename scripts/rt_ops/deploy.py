@@ -343,8 +343,8 @@ class _Deploy:
         storage_file = self.k8s_dir / STORAGE_FILE
         try:
             template = storage_file.read_text("utf-8")
-        except OSError:
-            template = ""
+        except (OSError, UnicodeDecodeError):
+            template = ""  # не читается или не UTF-8 — TEMPLATE_ERROR
         if not check_template(template):
             raise OpsError(TEMPLATE_ERROR)
         storage = render_storage(template, server, path)

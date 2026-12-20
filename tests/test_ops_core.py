@@ -9,6 +9,8 @@ bash-скриптах), poll на виртуальных часах, разбо�
 import http.client
 import io
 import os
+import signal
+import sys
 import tempfile
 import unittest
 import urllib.error
@@ -29,6 +31,7 @@ from rt_demo.manifests import (
 from rt_ops import cli, constants
 from rt_ops.console import Checks, Console
 from rt_ops.errors import OpsError, UsageError
+from rt_ops.handler import Handler
 from rt_ops.runtime import (
     Completed,
     HttpResult,
@@ -311,6 +314,27 @@ class SubprocessRunnerTest(unittest.TestCase):
         res = SubprocessRunner().run(["/nonexistent-dir/no-such-cmd"])
         self.assertEqual(res.rc, 127)
 
+    def test_non_utf8_output_replaced(self) -> None:
+        """Байт не из UTF-8 в выводе — U+FFFD, а не UnicodeDecodeError."""
+        code = (
+            "import sys; sys.stdout.buffer.write(b'a\\xffb');"
+            " sys.stderr.buffer.write(b'\\xfe')"
+        )
+        res = SubprocessRunner().run([sys.executable, "-c", code])
+        self.assertEqual(res.rc, 0)
+        self.assertEqual(res.out, "a\ufffdb")
+        self.assertEqual(res.err, "\ufffd")
+
+    def test_killed_by_signal_is_128_plus_n(self) -> None:
+        """Дочерний процесс убит сигналом N — rc 128+N, как в shell."""
+        code = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+        res = SubprocessRunner().run([sys.executable, "-c", code])
+        self.assertEqual(res.rc, 128 + signal.SIGKILL)
+        res = SubprocessRunner().run(
+            [sys.executable, "-c", code], capture=False
+        )
+        self.assertEqual(res.rc, 128 + signal.SIGKILL)
+
 
 class _Resp:
     """Ответ urlopen, у которого read() бросает IncompleteRead."""
@@ -425,11 +449,11 @@ class CliTest(unittest.TestCase):
 class _patched_command:  # noqa: N801  # контекстный менеджер, как patch
     """Временно подменяет обработчик подкоманды в cli.COMMANDS."""
 
-    def __init__(self, name: str, handler: cli.Handler) -> None:
+    def __init__(self, name: str, handler: Handler) -> None:
         """Запоминает имя и новый обработчик."""
         self._name = name
         self._handler = handler
-        self._saved: cli.Handler | None = None
+        self._saved: Handler | None = None
 
     def __enter__(self) -> None:
         """Ставит новый обработчик."""
