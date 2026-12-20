@@ -11,6 +11,7 @@ HTTP и TCP. Сценарии получают Runtime параметром, п�
   читать до EOF или таймаута (замена ``echo | nc -w 3 IP P``).
 """
 
+import http.client
 import os
 import shutil
 import socket
@@ -25,7 +26,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, TextIO
 
-# Код выхода, если команда не найдена или превысила таймаут (как в shell).
+# Коды выхода как в shell: команда не исполняется (нет прав, путь через
+# файл), не найдена, превысила таймаут.
+RC_NOT_EXECUTABLE = 126
 RC_NOT_FOUND = 127
 RC_TIMEOUT = 124
 
@@ -126,7 +129,10 @@ class SubprocessRunner:
         capture: bool = True,
         timeout: float | None = None,
     ) -> Completed:
-        """Запускает команду; не найдена — 127, таймаут — 124."""
+        """Запускает команду; не найдена — 127, не исполняется — 126.
+
+        Таймаут — 124.
+        """
         try:
             res = subprocess.run(
                 list(argv),
@@ -138,6 +144,8 @@ class SubprocessRunner:
             )
         except FileNotFoundError as exc:
             return Completed(RC_NOT_FOUND, "", f"{exc}\n")
+        except (PermissionError, NotADirectoryError) as exc:
+            return Completed(RC_NOT_EXECUTABLE, "", f"{exc}\n")
         except subprocess.TimeoutExpired:
             return Completed(RC_TIMEOUT, "", "")
         return Completed(res.returncode, res.stdout or "", res.stderr or "")
@@ -158,19 +166,26 @@ class UrllibTransport:
         body: str | None,
         timeout: float,
     ) -> HttpResult:
-        """Выполняет запрос; сетевая ошибка или таймаут — status None."""
+        """Выполняет запрос; нет ответа или он битый — status None.
+
+        Сетевая ошибка, таймаут, неверная строка статуса или оборванное
+        тело (http.client.HTTPException) считаются отсутствием ответа,
+        как неудачный curl.
+        """
         data = body.encode() if body is not None else None
         req = urllib.request.Request(
             url, data=data, headers=headers, method=method
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                text = resp.read().decode("utf-8", "replace")
-                return HttpResult(resp.status, text)
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", "replace")
-            return HttpResult(exc.code, text)
-        except (OSError, ValueError):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    text = resp.read().decode("utf-8", "replace")
+                    return HttpResult(resp.status, text)
+            except urllib.error.HTTPError as exc:
+                with exc:
+                    text = exc.read().decode("utf-8", "replace")
+                return HttpResult(exc.code, text)
+        except (OSError, ValueError, http.client.HTTPException):
             return HttpResult(None, "")
 
 
@@ -216,6 +231,7 @@ class Runtime:
     tcp: TcpConnector
     repo_root: Path
     is_tty: bool
+    stdin_is_tty: bool
 
     @classmethod
     def real(cls) -> "Runtime":
@@ -236,4 +252,5 @@ class Runtime:
             tcp=SocketTcp(),
             repo_root=Path(__file__).resolve().parents[2],
             is_tty=sys.stdout.isatty(),
+            stdin_is_tty=sys.stdin.isatty(),
         )

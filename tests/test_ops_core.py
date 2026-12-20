@@ -6,11 +6,16 @@ bash-скриптах), poll на виртуальных часах, разбо�
 выхода cli.run. Сеть, кластер и окружение разработчика не используются.
 """
 
+import http.client
 import io
+import os
+import tempfile
 import unittest
+import urllib.error
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest import mock
 
 import _path  # noqa: F401  # импорт ради побочного эффекта: app/ в sys.path
 from fakes import FakeClock
@@ -24,7 +29,13 @@ from rt_demo.manifests import (
 from rt_ops import cli, constants
 from rt_ops.console import Checks, Console
 from rt_ops.errors import OpsError, UsageError
-from rt_ops.runtime import Completed, HttpResult, Runtime
+from rt_ops.runtime import (
+    Completed,
+    HttpResult,
+    Runtime,
+    SubprocessRunner,
+    UrllibTransport,
+)
 from rt_ops.waiting import poll
 
 
@@ -72,7 +83,9 @@ class _NoTcp:
         raise AssertionError(f"неожиданный TCP: {host}:{port}")
 
 
-def make_rt(*, is_tty: bool = False, stdin: str = "") -> Runtime:
+def make_rt(
+    *, is_tty: bool = False, stdin: str = "", stdin_is_tty: bool = False
+) -> Runtime:
     """Runtime на StringIO и фейках, без доступа к внешнему миру."""
     return Runtime(
         env={},
@@ -86,6 +99,7 @@ def make_rt(*, is_tty: bool = False, stdin: str = "") -> Runtime:
         tcp=_NoTcp(),
         repo_root=Path("/nonexistent-repo"),
         is_tty=is_tty,
+        stdin_is_tty=stdin_is_tty,
     )
 
 
@@ -172,15 +186,31 @@ class ConsoleTest(unittest.TestCase):
         )
         self.assertEqual(err(rt), "ПРЕДУПРЕЖДЕНИЕ: w\n")
 
-    def test_ask_reads_line(self) -> None:
-        """Приглашение ask — в stderr; возвращается строка без перевода."""
-        rt = make_rt(stdin="да\nлишнее\n")
+    def test_ask_prompt_on_tty_stdin(self) -> None:
+        """Stdin — терминал: приглашение в stderr, ответ без перевода."""
+        rt = make_rt(stdin="да\nлишнее\n", stdin_is_tty=True)
         self.assertEqual(Console(rt).ask("Продолжить? [y/N] "), "да")
         self.assertEqual(err(rt), "Продолжить? [y/N] ")
+
+    def test_ask_no_prompt_without_tty_stdin(self) -> None:
+        """Stdin не терминал: приглашение не печатается (как read -p)."""
+        rt = make_rt(stdin="y\n")
+        self.assertEqual(Console(rt).ask("Продолжить? [y/N] "), "y")
+        self.assertEqual(err(rt), "")
+
+    def test_ask_strips_blanks(self) -> None:
+        """Пробелы, табуляции и CR по краям отбрасываются (IFS read)."""
+        rt = make_rt(stdin=" \t y \r\n")
+        self.assertEqual(Console(rt).ask("? "), "y")
 
     def test_ask_eof_is_none(self) -> None:
         """EOF на stdin — None (отказ)."""
         rt = make_rt(stdin="")
+        self.assertIsNone(Console(rt).ask("? "))
+
+    def test_ask_partial_last_line_is_none(self) -> None:
+        """Нет перевода строки перед EOF — read падает: отказ (None)."""
+        rt = make_rt(stdin="y")
         self.assertIsNone(Console(rt).ask("? "))
 
 
@@ -256,6 +286,79 @@ class PollTest(unittest.TestCase):
         self.assertIsNone(poll(clock, 10, 3, fn))
         self.assertEqual(calls, [0, 3, 6, 9, 12])
         self.assertEqual(clock.sleeps, [3, 3, 3, 3])
+
+
+class SubprocessRunnerTest(unittest.TestCase):
+    """Коды выхода SubprocessRunner при ошибках запуска, как в shell."""
+
+    def test_not_executable_is_126(self) -> None:
+        """Файл без права на исполнение — rc 126."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "noexec")
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(path, 0o644)
+            self.assertEqual(SubprocessRunner().run([path]).rc, 126)
+
+    def test_not_a_directory_is_126(self) -> None:
+        """Путь через обычный файл (NotADirectoryError) — rc 126."""
+        with tempfile.NamedTemporaryFile() as f:
+            res = SubprocessRunner().run([os.path.join(f.name, "x")])
+        self.assertEqual(res.rc, 126)
+
+    def test_missing_is_127(self) -> None:
+        """Несуществующая команда — rc 127."""
+        res = SubprocessRunner().run(["/nonexistent-dir/no-such-cmd"])
+        self.assertEqual(res.rc, 127)
+
+
+class _Resp:
+    """Ответ urlopen, у которого read() бросает IncompleteRead."""
+
+    status = 200
+
+    def __enter__(self) -> "_Resp":
+        """Возвращает себя."""
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        """Ничего не освобождает."""
+
+    def read(self) -> bytes:
+        """Обрыв тела ответа."""
+        raise http.client.IncompleteRead(b"par")
+
+
+class UrllibTransportTest(unittest.TestCase):
+    """Битый или оборванный ответ — «нет ответа» (status None)."""
+
+    URL = "http://127.0.0.1:9/x"
+
+    def request(self) -> HttpResult:
+        """GET через UrllibTransport (urlopen подменён в тесте)."""
+        return UrllibTransport().request("GET", self.URL, {}, None, 5)
+
+    def test_bad_status_line(self) -> None:
+        """BadStatusLine из urlopen — HttpResult(None, "")."""
+        exc = http.client.BadStatusLine("garbage")
+        with mock.patch("urllib.request.urlopen", side_effect=exc):
+            self.assertEqual(self.request(), HttpResult(None, ""))
+
+    def test_incomplete_body(self) -> None:
+        """IncompleteRead при чтении тела — HttpResult(None, "")."""
+        with mock.patch("urllib.request.urlopen", return_value=_Resp()):
+            self.assertEqual(self.request(), HttpResult(None, ""))
+
+    def test_incomplete_error_body(self) -> None:
+        """IncompleteRead при чтении тела HTTPError — HttpResult(None, "")."""
+        exc = urllib.error.HTTPError(
+            self.URL, 500, "err", http.client.HTTPMessage(), None
+        )
+        with (
+            mock.patch.object(exc, "read", side_effect=_Resp().read),
+            mock.patch("urllib.request.urlopen", side_effect=exc),
+        ):
+            self.assertEqual(self.request(), HttpResult(None, ""))
 
 
 class CliTest(unittest.TestCase):

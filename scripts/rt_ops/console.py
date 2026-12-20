@@ -71,12 +71,19 @@ class Console:
         self.eprint(f"ПРЕДУПРЕЖДЕНИЕ: {text}")
 
     def ask(self, prompt: str) -> str | None:
-        """Печатает prompt в stderr и читает строку; EOF — None."""
-        self._write(self._rt.stderr, prompt)
+        """Читает ответ как ``read -r -p prompt``; EOF — None (отказ).
+
+        Приглашение печатается в stderr, только если stdin — терминал.
+        Пробелы, табуляции и CR по краям отбрасываются. Строка без
+        перевода строки перед EOF — тоже None: в bash ``read`` при этом
+        завершается с ошибкой и ответ считается пустым.
+        """
+        if self._rt.stdin_is_tty:
+            self._write(self._rt.stderr, prompt)
         line = self._rt.stdin.readline()
-        if not line:
+        if not line.endswith("\n"):
             return None
-        return line.rstrip("\n")
+        return line[:-1].strip(" \t\r")
 
 
 class Checks:
