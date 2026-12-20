@@ -579,7 +579,7 @@ PV, PVC, Namespace и NetworkPolicy `redis-bus-ingress` помечены тол�
 |-----|----------|------------|
 | `spec.selector` Deployment и Service | `app=<имя>` | связь объекта со своим подом |
 | `manifests.WORKER_SELECTOR` | `app.kubernetes.io/part-of=rt-demo,rt-demo/role=worker` | список воркеров (scale, status) |
-| `manifests.TEARDOWN_SELECTOR` (и `teardown.sh`) | `app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher` | всё, кроме лаунчера |
+| `manifests.TEARDOWN_SELECTOR` (`Launcher.teardown()` и fallback в `scripts/rt_ops/teardown.py`) | `app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher` | всё, кроме лаунчера |
 | `launcher.POD_SELECTOR` | `app.kubernetes.io/part-of=rt-demo` | поды на дашборде |
 | `deploy.sh`, `demo.sh` | `rt-demo/role=worker` | подсчёт воркеров |
 
@@ -1168,7 +1168,9 @@ Bash-протоколы заменены типами: строки и код г
    `launcher`.
 4. Если нужен новый kind (например, StatefulSet или ConfigMap), добавьте его в
    `launcher._KINDS`, в Role (`k8s/20-rbac.yaml`, только нужные глаголы), в цикл kind'ов в
-   `Launcher.teardown()` и в `teardown.sh` (`kubectl delete deploy,svc,job,…`).
+   `Launcher.teardown()` (`app/rt_demo/launcher.py`) и в fallback-удаление по
+   меткам в `scripts/rt_ops/teardown.py` (`_Teardown`, `kubectl delete
+   deploy,svc,job,…`).
 5. Тесты: `tests/test_collector.py` (с `import _path`), проверки манифеста в
    `test_manifests.py`, шаг bootstrap в `test_launcher.BootstrapTest`.
 6. Новые env-параметры добавьте в `Config` и `from_env`, в таблицы в

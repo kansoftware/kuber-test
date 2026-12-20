@@ -704,6 +704,17 @@ class TemplateTest(DeployCase):
         """server: __NFS_SERVER__x — поле не совпадает, ошибка."""
         self.check_bad("    server: __NFS_SERVER__x\n    path: __NFS_PATH__\n")
 
+    def test_crlf_template_rejected(self) -> None:
+        """CRLF-шаблон через deploy.run — ошибка (CR не нормализуется)."""
+        (self.k8s / "10-shared-storage.yaml").write_bytes(
+            self.GOOD.replace("\n", "\r\n").encode("utf-8")
+        )
+        c = self.cluster()
+        code, rt = self.run_deploy(c)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.err(rt), self.BAD)
+        self.assertFalse(any(s.startswith("apply") for s in c.kubectl_calls()))
+
     def test_missing_template(self) -> None:
         """Нет файла шаблона — та же ошибка."""
         (self.k8s / "10-shared-storage.yaml").unlink()

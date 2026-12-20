@@ -98,8 +98,10 @@ def _remove(path: Path) -> None:
 def _write(path: Path, text: str) -> bool:
     """Пишет text в path; не удалось — False (как ошибка редиректа)."""
     try:
-        path.write_text(text)
-    except OSError:
+        # Явно UTF-8: вывод kubectl декодирован как UTF-8 (с U+FFFD), а
+        # кодировка локали может не уметь эти символы.
+        path.write_text(text, encoding="utf-8")
+    except (OSError, ValueError):  # UnicodeError — подкласс ValueError
         return False
     return True
 

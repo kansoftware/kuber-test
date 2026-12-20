@@ -13,12 +13,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import _path  # noqa: F401  # импорт ради побочного эффекта: sys.path
 import ops_fakes
 from rt_ops import cli
 from rt_ops.constants import TEARDOWN_SELECTOR
-from rt_ops.runtime import Runtime
+from rt_ops.runtime import Completed, Runtime
 
 REPO = Path(__file__).resolve().parents[1]
 TEARDOWN_SH = REPO / "scripts" / "teardown.sh"
@@ -120,6 +121,34 @@ class LogsTest(TeardownCase):
             f"  логи предыдущего контейнера: {self.logs}/{PREV_NAME}\n",
             self.out(rt),
         )
+
+    def test_logs_written_as_utf8_regardless_of_locale(self) -> None:
+        """Логи пишутся в UTF-8 даже при ASCII-локали (U+FFFD, кириллица)."""
+
+        def ascii_locale(encoding: str | None, stacklevel: int = 2) -> str:
+            # Кодировка по умолчанию (локаль) — ASCII; явная — как есть.
+            return "ascii" if encoding in (None, "locale") else str(encoding)
+
+        c = self.cluster()
+        orig = c._kubectl
+
+        def logs_with_unicode(a: list[str]) -> Completed:
+            res = orig(a)
+            if a[:1] == ["logs"] and "--previous" not in a:
+                return Completed(res.rc, "старт \ufffd\n", res.err)
+            return res
+
+        with (
+            mock.patch.object(c, "_kubectl", logs_with_unicode),
+            mock.patch("io.text_encoding", ascii_locale),
+        ):
+            code, rt = self.run_td(c)
+        self.assertEqual(code, 0, self.err(rt))
+        self.assertEqual(
+            (self.logs / LOG_NAME).read_bytes(),
+            "старт \ufffd\n".encode(),
+        )
+        self.assertIn("  сохранено строк: 1\n", self.out(rt))
 
     def test_logs_fail_warns_and_continues(self) -> None:
         """Сбой kubectl logs — предупреждение, файла нет, teardown идёт."""

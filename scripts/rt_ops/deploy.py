@@ -342,7 +342,9 @@ class _Deploy:
         )
         storage_file = self.k8s_dir / STORAGE_FILE
         try:
-            template = storage_file.read_text("utf-8")
+            # Без universal newlines: CRLF-шаблон должен не пройти проверку,
+            # как в awk (поле «__NFS_SERVER__\r» не совпадает).
+            template = storage_file.read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError):
             template = ""  # не читается или не UTF-8 — TEMPLATE_ERROR
         if not check_template(template):
