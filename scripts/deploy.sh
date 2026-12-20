@@ -1,24 +1,30 @@
 #!/usr/bin/env bash
 # Развёртывание демо rt-demo: применение манифестов k8s/ (PV — с подстановкой
 # NFS_SERVER/NFS_PATH) и ожидание готовности. Не применяйте k8s/ вручную
-# (kubectl apply -f k8s/), если NFS-сервер и каталог отличаются от значений
-# по умолчанию: PV получит 192.168.122.60:/srv/rt-shared.
+# (kubectl apply -f k8s/): в k8s/10-shared-storage.yaml вместо адреса NFS стоят
+# плейсхолдеры __NFS_SERVER__/__NFS_PATH__, их подставляет только этот скрипт.
 #
 # Запуск (обычный пользователь с доступом kubectl к кластеру):
 #   scripts/deploy.sh
 #
-# Перед первым запуском пользователь (root) должен выполнить:
+# Перед первым запуском:
+#   cp cluster.env.example cluster.env — и вписать адреса узлов стенда;
 #   sudo scripts/setup-nfs.sh   — NFS-сервер и nfs-common на узлах;
 #   sudo scripts/load-image.sh  — образ rt-demo:1.0 в containerd всех узлов.
+#
+# Адреса берутся из cluster.env (путь: ${RT_CONFIG:-<repo>/cluster.env}, см.
+# scripts/lib/config.sh); переменная окружения имеет приоритет над файлом.
+# Встроенных значений по умолчанию для адресов нет: если значение не задано,
+# скрипт завершается с ошибкой до обращения к кластеру.
 #
 # Переменные:
 #   TOTAL_WORKERS  — сколько Deployment'ов worker'ов ждать (по умолчанию значение
 #                    env TOTAL_WORKERS контейнера launcher в k8s/30-launcher.yaml,
 #                    разбирается python3 + PyYAML; иначе 30). Целое 0..200.
 #   LAUNCHER_HOST  — адрес узла с NodePort launcher'а: POST /api/bootstrap и
-#                    ссылка на дашборд (по умолчанию 192.168.122.60)
-#   NFS_SERVER     — адрес NFS-сервера для PV rt-shared-pv (по умолчанию 192.168.122.60)
-#   NFS_PATH       — экспортируемый каталог (по умолчанию /srv/rt-shared)
+#                    ссылка на дашборд (по умолчанию CONTROL_IP из cluster.env)
+#   NFS_SERVER     — адрес NFS-сервера для PV rt-shared-pv (по умолчанию CONTROL_IP)
+#   NFS_PATH       — экспортируемый каталог (ключ NFS_PATH в cluster.env)
 #                    NFS_SERVER/NFS_PATH подставляются в k8s/10-shared-storage.yaml
 #                    при apply (файл не меняется). spec.nfs у PV неизменяем: чтобы
 #                    сменить сервер, сначала scripts/teardown.sh --all.
@@ -30,10 +36,9 @@ set -euo pipefail
 NS=rt-system
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 K8S_DIR="$ROOT/k8s"
+# shellcheck source=lib/config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
 
-# Значения NFS в k8s/10-shared-storage.yaml; deploy.sh заменяет именно их.
-NFS_SERVER_DEFAULT=192.168.122.60
-NFS_PATH_DEFAULT=/srv/rt-shared
 # Заголовок, без которого launcher отвечает 403 на изменяющие запросы
 # (защита от CSRF, не аутентификация).
 CSRF_HEADER='X-RT-Demo: 1'
@@ -88,15 +93,12 @@ TOTAL_WORKERS=$((10#$TOTAL_WORKERS))
 [ "$TOTAL_WORKERS" -le "$MAX_WORKERS" ] \
     || die "TOTAL_WORKERS=$TOTAL_WORKERS больше предела $MAX_WORKERS (rt_demo.config.MAX_WORKERS)"
 
-LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
-NFS_SERVER="${NFS_SERVER:-$NFS_SERVER_DEFAULT}"
-NFS_PATH="${NFS_PATH:-$NFS_PATH_DEFAULT}"
-# Проверка формата заодно гарантирует, что в значениях нет символов,
+# Адреса из cluster.env (env имеет приоритет) — до любого обращения к kubectl.
+# rt_validate заодно гарантирует, что в NFS_SERVER/NFS_PATH нет символов,
 # особых для sed (| & \ и перевода строки).
-[[ "$NFS_SERVER" =~ ^[A-Za-z0-9.:-]+$ ]] \
-    || die "NFS_SERVER: ожидается IP-адрес или имя узла, получено '$NFS_SERVER'"
-[[ "$NFS_PATH" =~ ^/[A-Za-z0-9._/-]*$ ]] \
-    || die "NFS_PATH: ожидается абсолютный путь из [A-Za-z0-9._/-], получено '$NFS_PATH'"
+rt_load_config
+rt_require LAUNCHER_HOST NFS_SERVER NFS_PATH
+rt_validate
 JOB_APPEAR_TIMEOUT="${JOB_APPEAR_TIMEOUT:-180}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-300}"
 WORKERS_TIMEOUT="${WORKERS_TIMEOUT:-300}"
@@ -137,10 +139,9 @@ if [ "$pv_phase" = "Released" ]; then
 fi
 
 # shared_storage — k8s/10-shared-storage.yaml с NFS_SERVER/NFS_PATH вместо
-# значений по умолчанию (заменяются только строки "server:" и "path:" PV).
+# плейсхолдеров __NFS_SERVER__/__NFS_PATH__.
 shared_storage() {
-    sed -e "s|^\([[:space:]]*server:[[:space:]]*\)${NFS_SERVER_DEFAULT//./\\.}[[:space:]]*\$|\\1${NFS_SERVER}|" \
-        -e "s|^\([[:space:]]*path:[[:space:]]*\)${NFS_PATH_DEFAULT}[[:space:]]*\$|\\1${NFS_PATH}|" \
+    sed -e "s|__NFS_SERVER__|$NFS_SERVER|g" -e "s|__NFS_PATH__|$NFS_PATH|g" \
         "$K8S_DIR/10-shared-storage.yaml"
 }
 
@@ -151,7 +152,11 @@ if ! awk -v srv="$NFS_SERVER" -v pth="$NFS_PATH" \
         '$1 == "server:" && $2 == srv {s = 1} $1 == "path:" && $2 == pth {p = 1}
          END {exit !(s && p)}' <<<"$storage"; then
     die "не удалось подставить NFS_SERVER/NFS_PATH в k8s/10-shared-storage.yaml
-  (ожидались строки 'server: $NFS_SERVER_DEFAULT' и 'path: $NFS_PATH_DEFAULT')"
+  (ожидались строки 'server: __NFS_SERVER__' и 'path: __NFS_PATH__')"
+fi
+if [[ "$storage" == *__NFS_* ]]; then
+    die "в k8s/10-shared-storage.yaml после подстановки остались плейсхолдеры __NFS_*
+  (ожидаются только __NFS_SERVER__ и __NFS_PATH__)"
 fi
 # Сначала namespace: остальные манифесты ссылаются на него. PV/PVC — через
 # stdin с подстановкой, остальные файлы k8s/ — как есть.

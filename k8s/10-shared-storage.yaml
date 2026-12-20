@@ -1,7 +1,10 @@
-# Общая папка для pod'ов на всех узлах: NFS-экспорт /srv/rt-shared на astra-58550
+# Общая папка для pod'ов на всех узлах: NFS-экспорт на сервере NFS_SERVER
 # (настраивается scripts/setup-nfs.sh). Статический PV без StorageClass + PVC.
+# __NFS_SERVER__ и __NFS_PATH__ — плейсхолдеры: значения подставляет
+# scripts/deploy.sh из cluster.env (env имеет приоритет). Применять этот файл
+# напрямую через kubectl apply нельзя — только через scripts/deploy.sh.
 # PV кластерный: teardown.sh удаляет его только с флагом --all; данные в
-# /srv/rt-shared на сервере NFS сохраняются (persistentVolumeReclaimPolicy: Retain).
+# каталоге NFS_PATH на сервере NFS сохраняются (persistentVolumeReclaimPolicy: Retain).
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -19,8 +22,8 @@ spec:
     - hard
     - nfsvers=4
   nfs:
-    server: 192.168.122.60
-    path: /srv/rt-shared
+    server: __NFS_SERVER__
+    path: __NFS_PATH__
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
