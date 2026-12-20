@@ -44,6 +44,7 @@ import signal
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from types import FrameType
 from typing import Any, Protocol, TypeVar
@@ -84,7 +85,8 @@ WORKER_NAME_RE = re.compile(r"^rt-worker-(\d{3,})$")
 K8S_NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 BROADCAST_COMMANDS = ("ping", "touch")
 # Подсказка, когда шины (Deployment redis-bus) нет: после teardown или до
-# первого bootstrap. Используется в 409 у scale и в 503 у broadcast.
+# первого bootstrap. Используется в 409 у scale (когда нужно создавать
+# worker'ов).
 BUS_MISSING_HINT = "шина не развёрнута, выполните POST /api/bootstrap"
 # Pod'ы на дашборде: только объекты демо (включая сам launcher).
 POD_SELECTOR = f"{m.PART_OF_KEY}={m.PART_OF_VALUE}"
@@ -594,6 +596,12 @@ class EventBuffer:
     launcher'е (1, 2, ...). Нумерация не зависит от часов узлов и не
     сбрасывается при вытеснении старых событий из кольца, поэтому клиент
     может запомнить последний seq и потом показать только более новые.
+
+    "epoch" — случайный идентификатор (uuid4 hex) этого буфера, то есть
+    процесса launcher'а: после перезапуска нумерация seq начинается
+    заново, и клиент по смене epoch понимает, что запомненный seq
+    больше не годится (сравнения seq для этого недостаточно: новый
+    launcher мог уже набрать столько же событий).
     """
 
     def __init__(self, maxlen: int = EVENTS_MAXLEN) -> None:
@@ -603,6 +611,7 @@ class EventBuffer:
         )
         self._lock = threading.Lock()
         self._seq = 0
+        self.epoch = uuid.uuid4().hex
 
     def add(self, raw: Any) -> JsonDict:
         """Добавляет событие и возвращает его в виде dict.
@@ -927,22 +936,23 @@ class Launcher:
         Лишние worker'ы и осиротевшие Service удаляются, недостающие
         создаются пачками. Возвращает {"count", "created", "deleted"}.
         Бросает BadRequestError при некорректном count и ConflictError,
-        если шины (Deployment redis-bus) нет — например, после teardown:
-        worker'ы без шины бесполезны, сначала нужен bootstrap. Тогда
-        ничего не создаётся и не удаляется.
+        если нужно создать worker'ов, а шины (Deployment redis-bus) нет —
+        например, после teardown: worker'ы без шины бесполезны, сначала
+        нужен bootstrap. Тогда ничего не создаётся и не удаляется.
+        Уменьшение (создавать никого не нужно) без шины разрешено.
         """
         count = validate_count(count, self.max_workers)
         with self._scale_lock:
-            if self.k8s.get("Deployment", m.REDIS_NAME) is None:
-                raise ConflictError(BUS_MISSING_HINT)
             deps = [
                 _name(d)
                 for d in self.k8s.list("Deployment", m.WORKER_SELECTOR)
             ]
+            to_create, to_delete = plan_scale(deps, count)
+            if to_create and self.k8s.get("Deployment", m.REDIS_NAME) is None:
+                raise ConflictError(BUS_MISSING_HINT)
             svcs = [
                 _name(s) for s in self.k8s.list("Service", m.WORKER_SELECTOR)
             ]
-            to_create, to_delete = plan_scale(deps, count)
             _, orphan_svcs = plan_scale(set(svcs) - set(deps), count)
             for name in to_delete:
                 self._delete_worker_objects(name)
@@ -1149,7 +1159,9 @@ class Launcher:
 
         Ошибки Kubernetes API и шины не пробрасываются, а попадают в поля
         "k8s_error" и "bus". "events_seq" — seq последнего принятого
-        события (0, если событий не было). Список общей папки ("shared")
+        события (0, если событий не было), "events_epoch" — идентификатор
+        буфера событий (меняется при перезапуске launcher'а, вместе с ним
+        начинается заново нумерация seq). Список общей папки ("shared")
         берётся из кэша :class:`SharedCache`, без обращения к файловой
         системе.
         """
@@ -1166,6 +1178,7 @@ class Launcher:
             "events": events,
             # Из того же снимка, что и "events": согласовано с ними.
             "events_seq": events[0]["seq"] if events else 0,
+            "events_epoch": self.events.epoch,
             # Только кэш: зависший NFS не блокирует статус (I2).
             "shared": self.shared.snapshot(),
         }
@@ -1375,7 +1388,10 @@ def create_app(launcher: Launcher) -> Any:
         except Exception as exc:  # шина недоступна
             return (
                 jsonify(
-                    error=f"шина недоступна: {exc}; если {BUS_MISSING_HINT}"
+                    error=(
+                        f"шина недоступна: {exc}. Если шина не развёрнута, "
+                        "выполните POST /api/bootstrap"
+                    )
                 ),
                 503,
             )

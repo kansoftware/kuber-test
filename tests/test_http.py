@@ -172,6 +172,7 @@ class HttpTest(unittest.TestCase):
         data = resp.get_json()
         self.assertEqual(data["namespace"], "rt-system")
         self.assertIn("available", data["shared"])
+        self.assertEqual(data["events_epoch"], self.la.events.epoch)
 
     # --- CSRF-заголовок
 
@@ -266,8 +267,11 @@ class HttpTest(unittest.TestCase):
             self.call("POST", "/api/bus/broadcast", {"cmd": "ping"}, CSRF),
             503,
         )
-        self.assertIn("шина недоступна", err)
-        self.assertIn("POST /api/bootstrap", err)
+        self.assertEqual(
+            err,
+            "шина недоступна: fake redis is down. Если шина не развёрнута, "
+            "выполните POST /api/bootstrap",
+        )
 
     def test_workers_409_after_teardown(self) -> None:
         """После teardown /api/workers -> 409 с подсказкой, ничего не создано.
@@ -291,6 +295,10 @@ class HttpTest(unittest.TestCase):
         st = self.call("GET", "/api/status").get_json()
         self.assertEqual(st["bootstrap"]["phase"], "torn-down")
         self.assertEqual(st["events_seq"], 0)
+        # уменьшение (создавать никого не нужно) без шины разрешено
+        resp = self.call("POST", "/api/workers", {"count": 0}, CSRF)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json()["created"], [])
 
     def test_bootstrap_202_then_409(self) -> None:
         """/api/bootstrap: 202 при старте, 409 пока идёт, 202 после."""

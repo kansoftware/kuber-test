@@ -968,6 +968,44 @@ class BootstrapTest(unittest.TestCase):
         self.assertEqual(res["deleted"], [m.worker_name(i) for i in (7, 6, 5)])
         self.assertEqual(la.scale(5)["created"], [m.worker_name(5)])
 
+    def test_scale_down_without_bus_allowed(self) -> None:
+        """Без шины уменьшение разрешено, увеличение -> ConflictError (409).
+
+        Уменьшение никого не создаёт, поэтому шина для него не нужна;
+        409 — только когда пришлось бы создавать worker'ов.
+        """
+        la, k8s, _, _ = make()
+        k8s.status_hook = ready_hook
+        la.bootstrap()
+        del k8s.objects[("Deployment", m.REDIS_NAME)]  # шина пропала
+        k8s.calls.clear()
+        with self.assertRaises(launcher.ConflictError) as cm:
+            la.scale(8)
+        self.assertEqual(launcher.http_status(cm.exception), 409)
+        self.assertEqual(
+            [c for c in k8s.calls if c[0] in ("create", "replace", "delete")],
+            [],
+        )
+        res = la.scale(4)
+        self.assertEqual(res["created"], [])
+        self.assertEqual(res["deleted"], [m.worker_name(i) for i in (7, 6, 5)])
+        self.assertEqual(
+            k8s.names("Deployment"), [m.worker_name(i) for i in (1, 2, 3, 4)]
+        )
+        # та же цель — тоже без шины (создавать нечего)
+        self.assertEqual(
+            la.scale(4), {"count": 4, "created": [], "deleted": []}
+        )
+        self.assertEqual(
+            la.scale(0)["deleted"], [m.worker_name(i) for i in (4, 3, 2, 1)]
+        )
+        # после teardown (worker'ов нет) scale 0 — тоже не 409
+        self.assertEqual(
+            la.scale(0), {"count": 0, "created": [], "deleted": []}
+        )
+        with self.assertRaises(launcher.ConflictError):
+            la.scale(1)
+
     def test_scale_works_after_teardown_during_bootstrap(self) -> None:
         """Teardown посреди bootstrap не ломает следующий bootstrap и scale."""
         # Регрессия Important #1: свой cancel у каждого запуска.
@@ -1347,6 +1385,23 @@ class EventsTest(unittest.TestCase):
         st = la.status()
         self.assertEqual(st["events_seq"], 2)
         self.assertEqual(st["events"][0]["seq"], 2)
+
+    def test_status_events_epoch(self) -> None:
+        """events_epoch постоянен в процессе и свой у каждого launcher'а.
+
+        По смене epoch demo.sh узнаёт о перезапуске, даже если новый
+        launcher уже набрал seq не меньше запомненного.
+        """
+        la, _, _, _ = make()
+        epoch = la.status()["events_epoch"]
+        self.assertRegex(epoch, r"^[0-9a-f]{32}$")
+        la.events.add('{"type":"pong"}')
+        self.assertEqual(la.status()["events_epoch"], epoch)
+        la2, _, _, _ = make()  # «перезапущенный» launcher
+        self.assertNotEqual(la2.status()["events_epoch"], epoch)
+        self.assertNotEqual(
+            launcher.EventBuffer().epoch, launcher.EventBuffer().epoch
+        )
 
     def test_subscriber_receives_and_reconnects(self) -> None:
         """run_subscriber переподключается и складывает события в буфер."""

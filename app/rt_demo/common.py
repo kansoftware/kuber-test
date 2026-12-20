@@ -46,9 +46,23 @@ _lock_unsupported_warned = False
 # Блокировки fcntl.lockf принадлежат процессу, а не потоку: потоки одного
 # процесса ими не разделяются (второй поток «захватывает» уже взятую
 # процессом блокировку, а LOCK_UN одного потока снимает её и у другого).
-# Поэтому append_line держит ещё и этот замок на время open, lockf,
-# write и close.
-_append_lock = threading.Lock()
+# Поэтому append_line держит ещё и замок потоков на время open, lockf,
+# write и close. Замок — свой для каждого файла (ключ — os.path.abspath),
+# чтобы зависшая запись в один файл (например, events.log на NFS) не
+# блокировала запись в другой (worker.log). _append_locks_guard защищает
+# только сам словарь.
+_append_locks: dict[str, threading.Lock] = {}
+_append_locks_guard = threading.Lock()
+
+
+def _append_lock_for(path: str) -> threading.Lock:
+    """Возвращает замок потоков для файла path (создаёт при первом вызове)."""
+    key = os.path.abspath(path)
+    with _append_locks_guard:
+        lock = _append_locks.get(key)
+        if lock is None:
+            lock = _append_locks[key] = threading.Lock()
+        return lock
 
 
 class PubSubLike(Protocol):
@@ -174,7 +188,8 @@ def append_line(path: str, line: str) -> None:
 
     ``lockf`` действует между процессами, но не между потоками одного
     процесса, поэтому open, lockf, запись и close выполняются ещё и под
-    модульным ``threading.Lock``.
+    ``threading.Lock`` этого файла (свой замок на каждый путь, ключ —
+    ``os.path.abspath``: запись в один файл не ждёт запись в другой).
 
     Если сервер не поддерживает блокировки (``lockf`` → ``ENOLCK``),
     строка пишется без блокировки; предупреждение логируется один раз
@@ -185,7 +200,7 @@ def append_line(path: str, line: str) -> None:
     data = (line.rstrip("\n") + "\n").encode("utf-8")
     # open/close тоже под замком: закрытие любого fd файла снимает все
     # lockf-блокировки процесса на нём, в том числе взятую другим потоком.
-    with _append_lock:
+    with _append_lock_for(path):
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
             locked = True

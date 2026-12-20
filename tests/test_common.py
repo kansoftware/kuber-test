@@ -128,6 +128,27 @@ class AppendLineTest(unittest.TestCase):
         self.assertEqual(state["max"], 1)
         self.assertEqual(len(self.read().splitlines()), _THREADS * 20)
 
+    def test_lock_of_one_file_does_not_block_another(self) -> None:
+        """Занятый замок файла A не мешает записи в файл B (замки по путям)."""
+        other = os.path.join(self._tmp.name, "worker.log")
+        done = threading.Event()
+
+        def write_other() -> None:
+            common.append_line(other, "b")
+            done.set()
+
+        lock_a = common._append_lock_for(self.path)
+        with lock_a:  # будто запись в A зависла (NFS)
+            t = threading.Thread(target=write_other)
+            t.start()
+            self.assertTrue(done.wait(5), "запись в B ждала замок A")
+            t.join(5)
+        with open(other, "rb") as f:
+            self.assertEqual(f.read(), b"b\n")
+        # Один и тот же файл под разными написаниями пути — один замок.
+        alias = os.path.join(self._tmp.name, "sub", ".", "events.log")
+        self.assertIs(common._append_lock_for(alias), lock_a)
+
     def test_lock_released_when_write_fails(self) -> None:
         """Ошибка os.write: исключение проброшено, блокировка снята."""
         real_lockf = fcntl.lockf
