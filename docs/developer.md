@@ -223,7 +223,10 @@ flowchart LR
   эксклюзивной `fcntl.lockf(LOCK_EX)`; блокировка снимается в `finally`.
   Блокировки `lockf` принадлежат процессу и потоки одного процесса не
   разделяют, поэтому open, `lockf`, запись и close выполняются ещё и под
-  модульным `threading.Lock`.
+  `threading.Lock` этого файла: замки хранятся в словаре по
+  `os.path.abspath(path)` (сам словарь защищён отдельным маленьким замком).
+  Замок свой для каждого файла, чтобы зависшая запись в один файл (например,
+  `events.log` на NFS) не блокировала запись в другой (`worker.log`).
   Зачем: в `events.log` одновременно пишут pod'ы с разных узлов, а `O_APPEND`
   на NFS не атомарен между клиентами — каждый клиент сам вычисляет конец
   файла, и параллельные записи затирают друг друга (NUL-байты, пропавшие
@@ -381,10 +384,12 @@ Any]`), которые строят манифесты объектов, соз�
 - `scale(count)` под `_scale_lock`: удаляет лишних worker'ов (Deployment и
   Service) с конца, удаляет «осиротевшие» Service без Deployment с номером
   больше `count`, создаёт недостающих. Возвращает `{"count", "created",
-  "deleted"}`. Если Deployment `redis-bus` отсутствует (после teardown или
-  до первого bootstrap), бросает `ConflictError(BUS_MISSING_HINT)` («шина не
-  развёрнута, выполните POST /api/bootstrap», `409`) и ничего не создаёт и не
-  удаляет, в том числе при `count=0`: worker'ы без шины бесполезны.
+  "deleted"}`. Если нужно создать хотя бы одного worker'а, а Deployment
+  `redis-bus` отсутствует (после teardown или до первого bootstrap), бросает
+  `ConflictError(BUS_MISSING_HINT)` («шина не развёрнута, выполните POST
+  /api/bootstrap», `409`) и ничего не создаёт и не удаляет: worker'ы без шины
+  бесполезны. Уменьшение (создавать никого не нужно, цель не больше текущего
+  числа Deployment'ов, в том числе `count=0`) без шины разрешено.
 - `delete_worker(name)`, `delete_pod(name)` (только pod'ы с `part-of=rt-demo`),
   `broadcast(cmd)`.
 - `teardown()`: выставляет флаг отмены текущего bootstrap и ждёт его поток
@@ -492,9 +497,14 @@ Launcher (`EventBuffer.add`) хранит 50 последних событий. 
 "ts": …}`. Под `_lock` каждому событию ставится поле `seq` — монотонный номер
 приёма в этом процессе launcher'а (1, 2, …; поле `seq` из сообщения
 заменяется). Нумерация не сбрасывается при вытеснении старых событий из
-кольца, но начинается заново при перезапуске launcher'а. Клиент запоминает
-`events_seq` из `/api/status` и затем берёт только события с большим `seq`;
-так делает `scripts/demo.sh`. В отличие от `ts`, `seq` не зависит от часов
+кольца, но начинается заново при перезапуске launcher'а. У буфера есть
+`epoch` — `uuid4().hex`, созданный один раз на буфер (то есть на процесс
+launcher'а); в `/api/status` он отдаётся как `events_epoch`. Клиент
+запоминает `events_epoch` и `events_seq` из `/api/status` и затем берёт
+только события с большим `seq`; если `events_epoch` сменился, launcher
+перезапущен, и новыми считаются все события буфера (одного сравнения `seq`
+мало: новый launcher мог уже набрать столько же событий). Так делает
+`scripts/demo.sh`. В отличие от `ts`, `seq` не зависит от часов
 узлов. Дашборд `seq` не показывает.
 
 Pub/sub в Redis не хранит сообщения: события, опубликованные, пока launcher
@@ -627,10 +637,10 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `GET /` | — | `200` HTML-дашборд | — |
 | `GET /api/status` | — | `200` статус (см. ниже) | ошибки k8s/Redis передаются в полях `k8s_error`/`bus`, а не кодом ответа |
 | `POST /api/bootstrap` | — | `202 {"started": true}` | `409` — bootstrap уже выполняется |
-| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `409` — нет Deployment `redis-bus` («шина не развёрнута, выполните POST /api/bootstrap», ничего не изменено; также при `count=0`), `502` — ошибка Kubernetes API |
+| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `409` — нужно создать worker'ов, а Deployment `redis-bus` нет («шина не развёрнута, выполните POST /api/bootstrap», ничего не изменено; уменьшение, в том числе до `count=0`, без шины разрешено), `502` — ошибка Kubernetes API |
 | `DELETE /api/workers/<name>` | — | `200 {"deployment": bool, "service": bool, "name": "<name>"}` | `400` — имя не `rt-worker-NNN`, `404` — нет ни Deployment, ни Service |
 | `POST /api/pods/<pod>/delete` | — | `200 {"deleted": "<pod>"}` | `400` — недопустимое имя или pod не из rt-demo, `404` — pod не найден |
-| `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | `200 {"cmd": "ping", "receivers": N}` | `400` — неизвестная cmd, `503` — шина недоступна (`"шина недоступна: <ошибка>; если шина не развёрнута, выполните POST /api/bootstrap"`) |
+| `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | `200 {"cmd": "ping", "receivers": N}` | `400` — неизвестная cmd, `503` — шина недоступна (`"шина недоступна: <ошибка>. Если шина не развёрнута, выполните POST /api/bootstrap"`) |
 | `POST /api/teardown` | — | `200 {"deleted": {"Deployment": […], "Service": […], "Job": […]}}` после остановки идущего bootstrap; фаза bootstrap становится `torn-down` | `409` — bootstrap не остановился за 60 с («bootstrap ещё выполняется…», ничего не удалено; повторите), `502` |
 
 Формат ошибки: `{"error": "<текст>"}`. Соответствие исключений и кодов задано в
@@ -669,6 +679,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
   "events": [{"type": "pong", "worker": "rt-worker-001", "pod": "…", "node": "…", "ts": 1797665410.1,
               "seq": 42}],
   "events_seq": 42,
+  "events_epoch": "3f2a…",
   "shared": {"dir": "/shared", "files": [{"path": "workers/rt-worker-001.log", "size": 1234,
              "mtime": 1797665410.0, "dir": false}], "truncated": false, "error": null,
              "available": true, "age": 1.2, "unavailable": null}
@@ -687,11 +698,13 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 `bootstrap.phase` принимает значения `idle` (bootstrap ни разу не
 запускался), `starting`, `redis`, `bus-init`, `workers`, `done`, `error`,
 `cancelled`, `torn-down` (объекты удалены `POST /api/teardown`, шины нет;
-`POST /api/workers` отвечает `409` до `POST /api/bootstrap`). `bus` — `"ok"`
+`POST /api/workers`, который создал бы worker'ов, отвечает `409` до
+`POST /api/bootstrap`; уменьшение разрешено). `bus` — `"ok"`
 или `"down: <ошибка>"`. `events` упорядочены от новых к старым, у каждого
 есть `seq` ([раздел 4](#4-протокол-redis-шины)). `events_seq` — `seq`
 последнего принятого события (`0`, если событий не было); берётся из того же
-снимка буфера, что и `events`.
+снимка буфера, что и `events`. `events_epoch` — идентификатор буфера событий
+(`uuid4` hex); меняется только при перезапуске launcher'а.
 
 ---
 
@@ -804,12 +817,12 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 |------|---------------|
 | `test_config.py` | значения по умолчанию, разбор env, ошибки, ограничения между полями (`MAX_WORKERS`, `PORT_WORKERS`, диапазон NodePort, `REDIS_PORT`) |
 | `test_manifests.py` | метки, Redis, Job, Deployment и Service worker'ов |
-| `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), потоки одного процесса не пишут одновременно, блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
+| `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), потоки одного процесса не пишут одновременно, занятый замок одного файла не мешает записи в другой, блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
 | `test_bus_init.py` | `wait_for_bus`, `reset_bus`, `prepare_shared`, `main` |
 | `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost; медленный клиент отключается по дедлайну, предел одновременных подключений), shutdown, `run`, сигналы, `worker_from_env` |
-| `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), teardown → фаза `torn-down` и `409` у scale без `redis-bus`, status (`events_seq`), EventBuffer (монотонный `seq`, в том числе после вытеснения и из нескольких потоков)/подписчик, `K8sOps` с поддельным API, `http_status` |
+| `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), teardown → фаза `torn-down` и `409` у scale без `redis-bus` (только при создании; уменьшение разрешено), status (`events_seq`, `events_epoch`), EventBuffer (монотонный `seq`, в том числе после вытеснения и из нескольких потоков)/подписчик, `K8sOps` с поддельным API, `http_status` |
 | `test_dashboard.py` | содержимое и экранирование HTML, заголовок `X-RT-Demo` в `fetch()`, предупреждение о недоступной общей папке |
-| `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `409` у `/api/workers` после teardown, `/healthz`, HTML `/` |
+| `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `409` у `/api/workers` после teardown (увеличение; уменьшение до 0 — `200`), `events_epoch` в `/api/status`, `/healthz`, HTML `/` |
 
 `test_launcher.py` проверяет также `csrf_error`, `carry_over` и
 read-modify-replace в `ensure` (включая повтор при `409` на replace), `SharedCache` (snapshot не трогает ФС, зависший
@@ -855,12 +868,17 @@ STUB_VERBOSE=1 tests/scripts/test_demo_stub.sh   # плюс полный выв�
 JSON-состоянию), `kubectl` и `nc`. Сценарии: всё готово (все `✓`, exit 0,
 лог launcher'а сохранён); шина down / фаза `torn-down` (preflight с bootstrap
 при `DEMO_AUTO=1`, отказ «N», таймаут готовности — exit 1); broadcast → `503`;
-в буфере только старые события; перезапуск launcher'а (`events_seq`
-уменьшился); сбой `/api/status` при снятии базового `seq`; сразу после
+в буфере только старые события; перезапуск launcher'а (`events_epoch`
+сменился — и когда `events_seq` уменьшился, и когда новый launcher уже набрал
+`seq` не меньше запомненного: события засчитываются); сбой `/api/status` при
+снятии базового `seq` (события не засчитываются и не ожидаются); сразу после
 `deploy.sh` живых меньше `total_workers` (preflight ждёт heartbeat без
-bootstrap; не дождался за `ALIVE_WAIT` — предлагает bootstrap); после
+bootstrap); pod'ы медленные — живые не появились за `READY_TIMEOUT` (bootstrap
+не запускается, exit 1 с подсказкой `kubectl get pods` / `describe`); после
 масштабирования живых 19 из 20 (`✗` перед broadcast); `started` только от
-удалённого pod'а (`✗`); сбой `kubectl
+удалённого pod'а (`✗`); лишний ответивший worker (`✓` с примечанием);
+не ответившие живые worker'ы (`✗` с их именами); шина пропала после
+preflight (уменьшение проходит, увеличение — `409`, `✗`); сбой `kubectl
 logs` в `teardown.sh` (только предупреждение). Ожидаемый результат —
 `Итого: пройдено N, не пройдено 0`. `unittest discover` этот тест не
 запускает.

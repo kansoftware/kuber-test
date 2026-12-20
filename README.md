@@ -150,12 +150,17 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 Перед шагами `demo.sh` проверяет готовность (preflight): фаза bootstrap `done`, Deployment
 `redis-bus` Ready, шина `ok`, Deployment'ов worker'ов столько же, сколько `total_workers`, и
 не меньше `total_workers` живых по heartbeat. Если не хватает только живых (сразу после
-`deploy.sh` Deployment'ы уже созданы, а pod'ы ещё стартуют), скрипт сначала ждёт heartbeat
-до `ALIVE_WAIT` с без bootstrap и при успехе печатает `preflight OK`. Если не выполнены и
-другие условия (например, после teardown, фаза `torn-down`) или живые так и не появились,
-скрипт показывает состояние и предлагает выполнить `POST /api/bootstrap` (при `DEMO_AUTO=1`
-выполняет без вопроса). Затем ждёт готовности до `READY_TIMEOUT` с. При отказе или таймауте
-скрипт завершается с кодом 1.
+`deploy.sh` Deployment'ы уже созданы, а pod'ы ещё стартуют или стартуют медленно), скрипт
+ждёт heartbeat до `READY_TIMEOUT` секунд без bootstrap и при успехе печатает `preflight OK`.
+Если живые так и не появились, скрипт завершается с кодом 1 и сообщением «Deployment'ы
+есть, pod'ы не прислали heartbeat» (смотрите `kubectl -n rt-system get pods` и
+`kubectl describe pod`); bootstrap в этом случае не запускается — он бы не помог.
+Bootstrap предлагается только при структурной причине: фаза bootstrap не `done` (например,
+`torn-down` после teardown), `redis-bus` нет или не Ready, шина недоступна, Deployment'ов
+worker'ов не `total_workers`. Скрипт перечисляет невыполненные условия, показывает
+состояние и предлагает выполнить `POST /api/bootstrap` (при `DEMO_AUTO=1` выполняет без
+вопроса). Затем ждёт готовности до `READY_TIMEOUT` секунд. При отказе или таймауте скрипт
+завершается с кодом 1.
 
 Шаги `demo.sh` (время событий выводится в UTC):
 
@@ -174,14 +179,25 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 - шаг 3 — события `stopping` и `started` от `rt-worker-001` (`started` — от нового pod'а,
   события удалённого pod'а не засчитываются);
 - шаги 4–5 — число Deployment'ов worker'ов равно цели;
-- шаги 6–7 — перед broadcast живых по heartbeat столько же, сколько цель масштабирования
-  (20; ожидание до `ALIVE_WAIT` с); затем число `pong` (шаг 6) / `touched` (шаг 7) равно
-  числу живых worker'ов;
+- шаги 6–7 — перед broadcast живых по heartbeat не меньше цели масштабирования (20;
+  ожидание до `ALIVE_WAIT` секунд); затем все worker'ы, живые на момент команды, ответили
+  `pong` (шаг 6) / `touched` (шаг 7). Непосредственно перед broadcast скрипт запоминает
+  имена из `workers_alive` и ждёт (до `REPLY_WAIT` секунд), пока среди новых ответов
+  появятся все эти имена. Не ответившие перечисляются (`✗`). Лишние ответившие — например,
+  завершающийся после уменьшения pod, чей heartbeat ещё не истёк (TTL 15 с), — выводятся
+  примечанием и ошибкой не считаются;
 - каждый `POST` к API — успешный HTTP-ответ (например, `503` у broadcast — это `✗`).
 
-Учитываются только новые события. Перед командой скрипт запоминает `events_seq` из
-`/api/status` и затем считает события с `seq` больше запомненного. Поэтому старые события
-из буфера launcher'а не засчитываются. При `✗` сценарий продолжается. В конце выводится
+Критерий «живых достаточно» везде один — живых по heartbeat не меньше цели: в preflight
+(`total_workers`), после масштабирования и перед broadcast.
+
+Учитываются только новые события. Перед командой скрипт запоминает `events_epoch` и
+`events_seq` из `/api/status` и затем считает события с `seq` больше запомненного. Поэтому
+старые события из буфера launcher'а не засчитываются. Если `events_epoch` сменился,
+launcher перезапущен (нумерация `seq` началась заново) — новыми считаются все события
+буфера; сравнения `seq` для этого недостаточно, новый launcher мог уже набрать столько же
+событий. Если `/api/status` недоступен при запоминании, события не засчитываются (`✗`)
+и скрипт не ждёт их зря. При `✗` сценарий продолжается. В конце выводится
 строка `Проверок: N, ошибок: M` со списком ошибок. Если были `✗`, код выхода 1.
 
 Переменные `demo.sh`:
@@ -192,10 +208,10 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 | `NODE_IP` | `192.168.122.95` | узел для `nc` на NodePort 10001..10003 |
 | `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
 | `DEMO_TEARDOWN` | `1` | `0` — не удалять демо на шаге 9 |
-| `READY_TIMEOUT` | `300` | ожидание готовности после bootstrap в preflight, с |
-| `ALIVE_WAIT` | `60` | ожидание heartbeat от всех worker'ов, с: в preflight до предложения bootstrap, после масштабирования и перед broadcast на шагах 6–7 |
-| `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, с |
-| `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, с |
+| `READY_TIMEOUT` | `300` | ожидание готовности в preflight (heartbeat без bootstrap или после bootstrap), секунд |
+| `ALIVE_WAIT` | `60` | ожидание heartbeat от worker'ов после масштабирования и перед broadcast на шагах 6–7, секунд |
+| `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, секунд |
+| `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, секунд |
 | `LOG_DIR` | `/tmp` | каталог для логов launcher'а, которые сохраняет `teardown.sh` |
 
 Перед удалением `teardown.sh` сохраняет логи launcher'а в
@@ -229,9 +245,9 @@ scripts/teardown.sh             # 6. удаление (--all — также PV)
 |--------------|------|----------|
 | `GET /` | — | HTML-дашборд |
 | `GET /healthz` | — | `ok` (liveness/readiness) |
-| `GET /api/status` | — | JSON: bootstrap, pod'ы, Deployment'ы worker'ов, живые worker'ы, события шины (у каждого — номер приёма `seq`), `events_seq` (номер последнего события), файлы `/shared` |
+| `GET /api/status` | — | JSON: bootstrap, pod'ы, Deployment'ы worker'ов, живые worker'ы, события шины (у каждого — номер приёма `seq`), `events_seq` (номер последнего события), `events_epoch` (идентификатор буфера событий, меняется при перезапуске launcher'а), файлы `/shared` |
 | `POST /api/bootstrap` | — | повторный bootstrap (redis → Job → worker'ы); 409, если уже выполняется |
-| `POST /api/workers` | `{"count": N}` | масштабирование (0..200): создать недостающие или удалить лишние worker'ы с конца; 409, если шины (Deployment `redis-bus`) нет — сначала `POST /api/bootstrap` |
+| `POST /api/workers` | `{"count": N}` | масштабирование (0..200): создать недостающие или удалить лишние worker'ы с конца; 409, если нужно создавать worker'ов, а шины (Deployment `redis-bus`) нет — сначала `POST /api/bootstrap` (уменьшение без шины разрешено) |
 | `DELETE /api/workers/<name>` | — | удалить Deployment и Service worker'а |
 | `POST /api/pods/<pod>/delete` | — | удалить pod (Deployment пересоздаст его) |
 | `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | команда всем worker'ам через `rt:commands`; 503 с подсказкой про `POST /api/bootstrap`, если шина недоступна |
@@ -288,7 +304,7 @@ Launcher передаёт нужные из них worker'ам и Job'у. Пос
 | `deploy.sh`: namespace `Terminating` | `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
 | `Insufficient memory` / `OOMKilled` | уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml`, выполните `kubectl apply`, затем `POST /api/workers {"count":15}` |
 | Launcher в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`; проверьте RBAC и env |
-| Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` → 409, broadcast → 503 «шина не развёрнута» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/bootstrap`. `demo.sh` предлагает это сам |
+| Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` (увеличение) → 409 «шина не развёрнута», broadcast → 503 «шина недоступна… Если шина не развёрнута, выполните POST /api/bootstrap» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/bootstrap`. `demo.sh` предлагает это сам |
 | `demo.sh` завершился с кодом 1 | в конце вывода есть строка `Проверок: N, ошибок: M` и список `✗`; разберите шаги, отмеченные `✗` |
 | Нужны логи launcher'а после teardown | `teardown.sh` сохраняет их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` |
 | В `events.log` NUL-байты или пропавшие строки | так было до блокировки записей (`fcntl.lockf`). Старый файл можно очистить: `sudo truncate -s0 /srv/rt-shared/events.log` (bus-initializer его только дописывает) |
