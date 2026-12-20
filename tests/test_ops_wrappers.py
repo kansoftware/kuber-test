@@ -120,6 +120,23 @@ class WrapperSmokeTest(unittest.TestCase):
         self.assertIn("--all", res.stdout)
         self.assert_trap_unused()
 
+    def test_demo_deploy_help(self) -> None:
+        """demo.sh/deploy.sh --help — код 0: обёртка передаёт "$@"."""
+        missing = os.path.join(self.tmp, "no-such-cluster.env")
+        heads = {
+            "demo": "Пошаговый сценарий демонстрации rt-demo",
+            "deploy": "Развёртывание демо rt-demo",
+        }
+        for name, head in heads.items():
+            with self.subTest(wrapper=name):
+                res = self.run_wrapper(
+                    name, "--help", extra={"RT_CONFIG": missing}
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertTrue(res.stdout.startswith(head), res.stdout)
+                self.assertEqual(res.stderr, "")
+                self.assert_trap_unused()
+
     def test_missing_config_exit_1(self) -> None:
         """RT_CONFIG на несуществующий файл — код 1 и подсказка cp."""
         missing = os.path.join(self.tmp, "no-such-cluster.env")
