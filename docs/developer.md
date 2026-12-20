@@ -136,12 +136,14 @@ sequenceDiagram
 │   ├── worker.py           процесс воркера
 │   ├── launcher.py         оркестратор: K8sOps, Launcher, Flask API
 │   └── dashboard.py        HTML-дашборд (чистая функция status → html)
-├── tests/                  unittest: fakes.py, _path.py, test_*.py;
-│                           scripts/test_demo_stub.sh — stub-прогон demo.sh/teardown.sh;
-│                           scripts/test_config_sh.sh — проверка scripts/lib/config.sh
+├── tests/                  unittest: fakes.py, ops_fakes.py, _path.py, test_*.py;
+│                           test_ops_*.py — тесты scripts/rt_ops (deploy/demo/teardown)
 ├── k8s/                    манифесты, применяемые через scripts/deploy.sh (00–40)
-├── scripts/                build-image, setup-nfs, load-image, deploy, demo, teardown
-│   └── lib/config.sh       загрузка cluster.env (подключается через source)
+├── scripts/                build-image, setup-nfs, load-image (bash);
+│   │                       deploy, demo, teardown — обёртки над rt-ops.py
+│   ├── rt-ops.py           точка входа: rt-ops.py <deploy|demo|teardown> [аргументы]
+│   ├── rt_ops/             пакет на stdlib: подкоманды deploy/demo/teardown (см. 9.4)
+│   └── lib/config.sh       загрузка cluster.env для root-скриптов (подключается через source)
 ├── cluster.env.example     образец cluster.env: узлы, IP, SSH_USER, NFS (cluster.env — в .gitignore)
 ├── docs/                   deployment.md, developer.md
 ├── legacy/                 прежние launcher_sim.py и redis-test.yaml (не используются)
@@ -796,11 +798,13 @@ curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/teardown
   `redis`/`kubernetes`. Исключение — `tests/test_http.py`: ему нужен flask,
   поэтому на хосте (где flask нет) все его тесты пропускаются
   (`unittest.skipUnless`), а **выполняются они только в образе**
-  `rt-demo:1.0` (см. [9.2](#92-запуск)).
-- `tests/_path.py` добавляет `<repo>/app` в `sys.path`. Каждый тестовый модуль
-  начинается с `import _path  # noqa: F401`: `unittest discover -s tests`
-  запускает тесты как модули верхнего уровня, и пакет `rt_demo` иначе не
-  найдётся.
+  `rt-demo:1.0` (см. [9.2](#92-запуск)). Тесты `scripts/rt_ops` тоже не
+  используют сеть; единственное исключение — loopback-сервер на `127.0.0.1` в
+  `tests/test_ops_launcher_api.py`.
+- `tests/_path.py` добавляет `<repo>/app` и `<repo>/scripts` в `sys.path`.
+  Каждый тестовый модуль начинается с `import _path  # noqa: F401`:
+  `unittest discover -s tests` запускает тесты как модули верхнего уровня, и
+  пакеты `rt_demo` и `rt_ops` иначе не найдутся.
 - `tests/fakes.py`:
   - `FakeRedis` — in-memory замена `redis.Redis(decode_responses=True)`:
     `ping`, `set(ex=)`, `get`, `delete`, `keys`, `scan_iter(match=)`, `sadd`,
@@ -839,6 +843,16 @@ curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/teardown
 | `test_launcher.py` | отсутствие тяжёлых импортов, `plan_scale`, `ensure`, пачки, scale, удаление, broadcast, bootstrap (включая отмену и ошибки Job), teardown → фаза `torn-down` и `409` у scale без `redis-bus` (только при создании; уменьшение разрешено), status (`events_seq`, `events_epoch`), EventBuffer (монотонный `seq`, в том числе после вытеснения и из нескольких потоков)/подписчик, `K8sOps` с поддельным API, `http_status` |
 | `test_dashboard.py` | содержимое и экранирование HTML, заголовок `X-RT-Demo` в `fetch()`, предупреждение о недоступной общей папке |
 | `test_http.py` | **только в образе** (нужен flask): `create_app` через `test_client()` — карта маршрутов и методов, JSON-ошибки 400/403/404/405/409/500/502/503, `403` без `X-RT-Demo: 1` на всех изменяющих маршрутах (без побочных эффектов), `202`/`409` у `/api/bootstrap`, `409` у `/api/workers` после teardown (увеличение; уменьшение до 0 — `200`), `events_epoch` в `/api/status`, `/healthz`, HTML `/` |
+| `test_ops_core.py` | каркас `rt_ops`: константы, `Console`/`Checks` (формат `say`/`note`/`step`/`check`/`finish`), `poll` на виртуальных часах, `SubprocessRunner`, `UrllibTransport`, разбор подкоманд и коды выхода `cli.run` |
+| `test_ops_clusterenv.py` | `rt_ops.clusterenv` по таблице случаев и **паритет** с `scripts/lib/config.sh`: каждый случай прогоняется через bash (`source config.sh`) и через Python, stdout, код выхода и stderr должны совпасть (без bash класс пропускается); проверка владельца файла |
+| `test_ops_kubectl.py` | `rt_ops.kubectl` и kubectl-часть `FakeCluster` |
+| `test_ops_launcher_api.py` | `UrllibTransport` на loopback-сервере (единственный настоящий сокет в тестах `rt_ops`), `LauncherClient` (заголовок `X-RT-Demo: 1`, нет ответа — код `000`) |
+| `test_ops_events.py` | отбор новых событий шины по базе `epoch`/`seq` (раньше — встроенный Python-скрипт в `demo.sh`) |
+| `test_ops_status.py` | `ready_problems` (условия готовности preflight), имена живых воркеров, сводка `/api/status` |
+| `test_ops_deploy.py` | `deploy`: успешный прогон, `TOTAL_WORKERS` (PyYAML и без него), проверки таймаутов и аргументов, preflight, шаблон PV, apply и rollout, появление и завершение Job, обёртка `deploy.sh` |
+| `test_ops_demo.py` | `demo`: все сценарии прежнего bash stub-теста (те же ожидаемые тексты), вывод псевдокоманд, конфиг, обёртка `demo.sh` |
+| `test_ops_teardown.py` | `teardown`: логи лаунчера, `POST /api/teardown` с повторами при `409`, ожидание и удаление, конфиг и аргументы, обёртка `teardown.sh` |
+| `test_ops_wrappers.py` | smoke-тесты `scripts/rt-ops.py` и обёрток `scripts/{deploy,demo,teardown}.sh` отдельными процессами из `cwd=/`; импорт `rt_ops.constants` под `python3 -E` не тянет redis/kubernetes/flask; в обёртках нет `curl`, `nc` и heredoc |
 
 `test_launcher.py` проверяет также `csrf_error`, `carry_over` и
 read-modify-replace в `ensure` (включая повтор при `409` на replace), `SharedCache` (snapshot не трогает ФС, зависший
@@ -872,36 +886,31 @@ docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 \
 импортируют `rt_demo` из `/app` образа, то есть из версии кода на момент сборки
 образа.
 
-Скрипты `scripts/demo.sh` и `scripts/teardown.sh` проверяются без кластера
-stub-тестом (bash, нужен `python3`):
+Скрипты `scripts/deploy.sh`, `scripts/demo.sh` и `scripts/teardown.sh`
+проверяются без кластера тестами `tests/test_ops_*.py`; они входят в общий
+прогон `python3 -m unittest discover -s tests`:
 
 ```bash
-tests/scripts/test_demo_stub.sh                  # все сценарии; exit 0, если все прошли
-STUB_VERBOSE=1 tests/scripts/test_demo_stub.sh   # плюс полный вывод каждого прогона
+python3 -m unittest discover -s tests -p 'test_ops_*.py'      # только тесты rt_ops
+python3 -m unittest discover -s tests -p 'test_ops_demo.py' -v
 ```
 
-Он кладёт в начало `PATH` фейковые `curl` (отвечает как лаунчер по
-JSON-состоянию), `kubectl` и `nc`. Сценарии: всё готово (все `✓`, exit 0,
-лог лаунчера сохранён); шина down / фаза `torn-down` (preflight с bootstrap
-при `DEMO_AUTO=1`, отказ «N», таймаут готовности — exit 1); broadcast → `503`;
-в буфере только старые события; перезапуск лаунчера (`events_epoch`
-сменился — и когда `events_seq` уменьшился, и когда новый лаунчер уже набрал
-`seq` не меньше запомненного: события засчитываются); сбой `/api/status` при
-снятии базового `seq` (события не засчитываются и не ожидаются); сразу после
-`deploy.sh` живых меньше `total_workers` (preflight ждёт heartbeat без
-bootstrap); поды медленные — живые не появились за `READY_TIMEOUT` (bootstrap
-не запускается, exit 1 с подсказкой `kubectl get pods` / `describe`); после
-масштабирования живых 19 из 20 (`✗` перед broadcast); `started` только от
-удалённого пода (`✗`); лишний ответивший воркер (`✓` с примечанием);
-не ответившие живые воркеры (`✗` с их именами); шина пропала после
-preflight (уменьшение проходит, увеличение — `409`, `✗`); сбой `kubectl
-logs` в `teardown.sh` (только предупреждение). Ожидаемый результат —
-`Итого: пройдено N, не пройдено 0`. `unittest discover` этот тест не
-запускает. Адреса стенда stub-тест берёт из фиктивного `cluster.env` во временном
-каталоге (`RT_CONFIG`), поэтому настоящий `cluster.env` разработчика на результат не
-влияет; отдельный сценарий проверяет, что без конфига `demo.sh` завершается с кодом 1
-и подсказкой `cp cluster.env.example cluster.env` (так же `teardown.sh`), а
-`teardown.sh --help` работает.
+Сценарии подкоманд идут в том же процессе через `cli.run([...], runtime)`.
+Внешний мир заменяет `tests/ops_fakes.py`: `FakeCluster` — одновременно
+лаунчер (`Transport` для `http://HOST:10080`) и `kubectl` (`CommandRunner`) с
+общим состоянием, `FakeTcp` — NodePort воркеров; время — виртуальные часы,
+поэтому ожидания проходят мгновенно. Конфиг — фиктивный `cluster.env` во
+временном каталоге (`RT_CONFIG`) или явный env, настоящий `cluster.env` и
+окружение разработчика не используются. `test_ops_demo.py` переносит все
+сценарии прежнего bash stub-теста (удалён вместе с каталогом `tests/scripts/`):
+всё готово; шина down / фаза `torn-down` (preflight с bootstrap при
+`DEMO_AUTO=1`, отказ «N», таймаут готовности); broadcast → `503`; в буфере
+только старые события; перезапуск лаунчера (`events_epoch` сменился); сбой
+`/api/status` при снятии базового `seq`; сразу после `deploy.sh` живых меньше
+`total_workers`; медленные поды; 19 живых из 20; `started` только от удалённого
+пода; лишний и не ответившие воркеры; шина пропала после preflight; сбой
+`kubectl logs` в teardown; запуск без конфига (код 1 и подсказка
+`cp cluster.env.example cluster.env`).
 
 ### 9.3. Конфигурация стенда в скриптах: `scripts/lib/config.sh`
 
@@ -940,8 +949,8 @@ rt_validate LAUNCHER_HOST NODE_IP  # формат тех же ключей
   не `/` и без компонентов `.`/`..` (в `setup-nfs.sh` путь уходит в `mkdir -p` и
   `chmod 0777` от root), `NFS_NET`/`EXPORT_NET` — `^[0-9./]+$`, `SSH_USER` —
   `^[a-z_][a-z0-9_-]*$`; ошибка — `exit 1`. Это же
-  гарантирует, что в `NFS_SERVER`/`NFS_PATH` нет символов, особых для `sed` в
-  `deploy.sh`.
+  гарантирует, что подстановка `NFS_SERVER`/`NFS_PATH` в YAML-шаблон PV в
+  `deploy.sh` не ломает его разметку.
 - `rt_is_local_node NODE` — истина, если `NODE` — текущая машина (`hostname -s`,
   `hostname`, `CONTROL_HOST` или `CONTROL_IP`); используют `setup-nfs.sh` и
   `load-image.sh`, чтобы обработать локальный узел без ssh.
@@ -953,8 +962,8 @@ rt_validate LAUNCHER_HOST NODE_IP  # формат тех же ключей
 Особенности скриптов:
 
 - `deploy.sh` подставляет `NFS_SERVER`/`NFS_PATH` вместо плейсхолдеров
-  `__NFS_SERVER__`/`__NFS_PATH__` в `k8s/10-shared-storage.yaml` (`sed` →
-  `kubectl apply -f -`, файл не меняется). Применять этот файл или весь `k8s/`
+  `__NFS_SERVER__`/`__NFS_PATH__` в `k8s/10-shared-storage.yaml` (результат
+  подаётся на stdin `kubectl apply -f -`, файл не меняется). Применять этот файл или весь `k8s/`
   через `kubectl apply` напрямую нельзя.
 - `setup-nfs.sh` берёт `EXPORT_DIR`/`EXPORT_NET` из окружения, иначе из `NFS_PATH`/
   `NFS_NET`; `setup-nfs.sh` и `load-image.sh` берут `SSH_USER` из конфига, иначе
@@ -962,23 +971,77 @@ rt_validate LAUNCHER_HOST NODE_IP  # формат тех же ключей
 - Под обычным `sudo` `RT_CONFIG` пользователя не передаётся и читается
   `<repo>/cluster.env`; другой файл — `sudo RT_CONFIG=/путь/cluster.env …` или
   `sudo -E`.
-- `teardown.sh --help` работает без `cluster.env`.
+- `deploy.sh --help`, `demo.sh --help` и `teardown.sh --help` работают без
+  `cluster.env`.
 
-Тест библиотеки (bash, без сети и кластера):
+Для `deploy.sh`, `demo.sh` и `teardown.sh` та же логика продублирована на Python
+в `scripts/rt_ops/clusterenv.py` (`config_path`, `load`, `require`, `validate`;
+тексты ошибок дословно совпадают). `config.sh` остаётся для root-скриптов
+`setup-nfs.sh` и `load-image.sh`. **Менять оба файла вместе:** расхождение ловит
+тест паритета `tests/test_ops_clusterenv.py` (класс `ConfigShParity` прогоняет
+таблицу случаев через `source scripts/lib/config.sh` и через Python и сравнивает
+stdout, код выхода и stderr). Таблица покрывает то же, что прежний bash-тест библиотеки
+(удалён): чтение файла, приоритет env над файлом
+(в том числе пустая переменная окружения), производные значения, разбор без
+исполнения (`$(...)` не выполняется, строки-команды, неизвестные ключи, `export`,
+незакрытые кавычки — ошибка), проверка прав файла, сообщения `rt_require` (нет
+файла / нет ключа), форматы `rt_validate` (только переданные ключи, `SSH_USER`,
+`NFS_NET`, пути `/` и `..`). Проверки владельца файла (`OwnerCheck`) выполняются
+только для Python: в bash их не воспроизвести без root.
 
-```bash
-tests/scripts/test_config_sh.sh   # exit 0, если все проверки прошли
-```
+### 9.4. Пакет `scripts/rt_ops` (deploy, demo, teardown)
 
-Каждая проверка идёт в отдельном подшелле: ключи конфигурации снимаются из
-окружения, конфиг берётся из временного файла через `RT_CONFIG` с фиктивными
-адресами. Проверяются: чтение файла, приоритет env над файлом (в том числе пустая
-переменная окружения), производные значения, разбор без исполнения (`$(...)` не
-выполняется, строки-команды, неизвестные ключи, `export`, незакрытые кавычки —
-ошибка), проверка прав файла, сообщения `rt_require` (нет файла / нет ключа), форматы
-`rt_validate` (только переданные ключи, `SSH_USER`, `NFS_NET`, пути `/` и `..`),
-`rt_is_local_node` и то, что `ROOT` вызывающего скрипта не меняется.
-`unittest discover` этот тест не запускает.
+`scripts/deploy.sh`, `scripts/demo.sh` и `scripts/teardown.sh` — тонкие обёртки:
+проверяют, что `python3` есть в `PATH`, и выполняют
+`exec python3 -E scripts/rt-ops.py <команда> "$@"` (`-E` — переменные `PYTHON*`
+окружения не влияют). Нужен Python 3.11 или новее, только stdlib; PyYAML
+необязателен (импортируется через `importlib`, без него `TOTAL_WORKERS` = 30 с
+предупреждением). `curl`, `nc` и heredoc-Python больше не используются.
+`rt-ops.py` без подкоманды или с неизвестной — код 2.
+
+| Модуль | Назначение |
+|--------|------------|
+| `cli.py` | выбор подкоманды, коды выхода: код обработчика; `OpsError` — его код и `ОШИБКА: …` в stderr; Ctrl+C — 130 |
+| `handler.py` | `run_guarded`, `help_only` — разбор аргументов (`-h`/`--help`, неизвестный аргумент — `UsageError`, код 2) |
+| `runtime.py` | `Runtime`: env, `repo_root`, часы (`Clock`), запуск команд (`CommandRunner`, реализация `SubprocessRunner`), HTTP (`Transport`, реализация `UrllibTransport`), TCP (`TcpConnector`, реализация `SocketTcp`); в тестах подменяются фейками |
+| `console.py` | вывод: `Console` (`$ …`, шаги, примечания, предупреждения, вопросы) и `Checks` (`✓`/`✗`, итог) |
+| `errors.py` | `OpsError`, `UsageError`, `CommandFailedError` |
+| `settings.py` | `env_int`, `env_seconds`: целые неотрицательные значения из env |
+| `waiting.py` | `poll` — ожидание условия с таймаутом |
+| `clusterenv.py` | `cluster.env`, дубль `scripts/lib/config.sh` (см. 9.3) |
+| `kubectl.py` | обёртка `kubectl` |
+| `launcher_api.py` | `LauncherClient`: запросы к API лаунчера (`X-RT-Demo: 1`), нет ответа — код `000` |
+| `events.py` | новые события шины относительно базы `Baseline` (`epoch`, `seq`) |
+| `status.py` | `ready_problems` (условия готовности), сводка `/api/status` |
+| `constants.py` | `NS`, порт лаунчера, `MAX_WORKERS`, селекторы |
+| `deploy.py`, `demo.py`, `teardown.py` | подкоманды |
+
+Имена команд, аргументы, переменные окружения, порядок шагов, тексты сообщений
+и коды выхода сохранены. Отличия от прежних bash-версий:
+
+- `-h`/`--help` — справка и код 0. Неизвестный аргумент — код 2 и
+  `ОШИБКА: неизвестный аргумент: X (допустимо: -h, --help)` (`deploy`, `demo`)
+  или `ОШИБКА: неизвестный аргумент: X (допустимо: --all)` (`teardown`); раньше
+  лишние аргументы молча игнорировались.
+- Таймауты и число попыток (`JOB_APPEAR_TIMEOUT`, `JOB_TIMEOUT`,
+  `WORKERS_TIMEOUT`, `BOOTSTRAP_GRACE`, `READY_TIMEOUT`, `ALIVE_WAIT`,
+  `EVENT_WAIT`, `REPLY_WAIT`, `WAIT_TIMEOUT`, `TEARDOWN_RETRIES`) — целые
+  неотрицательные числа, пустое значение — по умолчанию. Проверка идёт до
+  обращения к кластеру: `ОШИБКА: JOB_TIMEOUT должно быть целым числом секунд,
+  получено '2*60'` (код 1). Bash-арифметика вида `2*60` больше не принимается.
+- В строках `$ …` у `demo.sh` вместо имён внутренних bash-функций и вызова
+  `nc` печатаются описания: `$ GET /api/status (сводка)`,
+  `$ события шины после seq N: <типы> <воркер>`,
+  `$ tcp IP:P (аналог: echo | nc -w 3 IP P)` (см.
+  [deployment.md, 5.1](deployment.md#51-scriptsdemosh)).
+- Шаг 9 `demo.sh` вызывает teardown в том же процессе; код проверки — как у
+  `scripts/teardown.sh`.
+
+Bash-протоколы заменены типами: строки и код готовности — `status.ready_problems`, строка
+`"epoch:seq"` с сентинелом `-` — `events.Baseline` или `None`, разбор
+`curl -w '%{http_code}'` — `HttpResult`, конвейеры `jsonpath | awk` — методы
+`Kubectl`, команда, обрывавшая скрипт по `set -e`, — `CommandFailedError` с её
+кодом.
 
 ---
 
@@ -988,24 +1051,24 @@ tests/scripts/test_config_sh.sh   # exit 0, если все проверки п�
 
 | Инструмент | Команда (из корня репозитория) | Ожидаемый вывод |
 |------------|--------------------------------|-----------------|
-| ruff (линтер) | `~/.local/bin/ruff check app tests` | `All checks passed!` |
-| ruff (формат) | `~/.local/bin/ruff format --check app tests` | `N files already formatted` |
-| mypy (код) | `python3 -m mypy -p rt_demo` | `Success: no issues found` |
-| mypy (тесты) | `python3 -m mypy tests` | `Success: no issues found` |
+| ruff (линтер) | `~/.local/bin/ruff check app tests scripts` | `All checks passed!` |
+| ruff (формат) | `~/.local/bin/ruff format --check app tests scripts` | `N files already formatted` |
+| mypy (код) | `python3 -m mypy -p rt_demo && python3 -m mypy -p rt_ops` | `Success: no issues found` (дважды) |
+| mypy (тесты и точка входа) | `python3 -m mypy tests scripts/rt-ops.py` | `Success: no issues found` |
 | тесты (хост) | `python3 -m unittest discover -s tests` | `OK (skipped=N)` — пропущены только HTTP-тесты |
 | тесты (образ) | `docker run --rm -v "$PWD:/src:ro" -w /src rt-demo:1.0 python3 -m unittest discover -s tests` | `OK`, без пропусков |
 
-Автоисправление: `~/.local/bin/ruff check --fix app tests` и
-`~/.local/bin/ruff format app tests`.
+Автоисправление: `~/.local/bin/ruff check --fix app tests scripts` и
+`~/.local/bin/ruff format app tests scripts`.
 
 Настройки:
 
 - ruff: `target-version = "py311"`, `line-length = 79`, правила `E`, `W`
   (pycodestyle / PEP 8), `F` (pyflakes), `I` (порядок импортов,
-  `known-first-party = ["rt_demo"]`), `N` (pep8-naming), `D` (pydocstyle,
+  `known-first-party = ["rt_demo", "rt_ops"]`; `src = ["app", "tests", "scripts"]`), `N` (pep8-naming), `D` (pydocstyle,
   `convention = "pep257"`), `ANN` (аннотации; `ANN401` отключено — `Any`
   допустим для манифестов и JSON), `UP`, `B`. Каталог `legacy/` исключён.
-- mypy: `strict = true`, `python_version = "3.11"`, `mypy_path = "app:tests"`,
+- mypy: `strict = true`, `python_version = "3.11"`, `mypy_path = "app:tests:scripts"`,
   `ignore_missing_imports = true` (redis/kubernetes/flask на хосте нет). Для
   тестовых модулей (`test_*`, `fakes`, `_path`) отключены
   `disallow_any_generics` и `warn_return_any`.

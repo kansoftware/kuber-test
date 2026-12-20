@@ -71,7 +71,7 @@ flowchart TB
 | Путь | Назначение |
 |------|------------|
 | `app/rt_demo/` | код: `launcher.py`, `worker.py`, `bus_init.py`, `manifests.py`, `config.py`, `dashboard.py`, `common.py` |
-| `tests/` | unit-тесты (stdlib `unittest`, без кластера и без redis/kubernetes; HTTP-тестам `test_http.py` нужен flask, они выполняются в образе); `fakes.py` — FakeRedis и FakeK8s |
+| `tests/` | unit-тесты (stdlib `unittest`, без кластера и без redis/kubernetes; HTTP-тестам `test_http.py` нужен flask, они выполняются в образе); `fakes.py` — FakeRedis и FakeK8s; `test_ops_*.py` и `ops_fakes.py` — тесты `scripts/rt_ops` (deploy/demo/teardown) с фейковыми кластером, TCP и часами |
 | `docs/deployment.md` | руководство по развертыванию |
 | `docs/developer.md` | документация программиста |
 | `Dockerfile` | образ `rt-demo:1.0` (FROM `astralinux:1.8`) |
@@ -83,12 +83,13 @@ flowchart TB
 | `k8s/40-networkpolicy.yaml` | NetworkPolicy: к Redis-шине (6379) только поды демо (flannel её не применяет, см. [docs/deployment.md, 2.2](docs/deployment.md#22-networkpolicy-для-redis-шины)) |
 | `scripts/build-image.sh` | сборка образа (обычный пользователь, docker) |
 | `cluster.env.example` | образец `cluster.env`: имена и IP узлов стенда, пользователь ssh, параметры NFS (сам `cluster.env` в git не хранится) |
-| `scripts/lib/config.sh` | загрузка `cluster.env` для скриптов (библиотека, подключается через `source`; сам `cluster.env` не исполняется) |
+| `scripts/lib/config.sh` | загрузка `cluster.env` для root-скриптов `setup-nfs.sh` и `load-image.sh` (библиотека, подключается через `source`; сам `cluster.env` не исполняется) |
 | `scripts/setup-nfs.sh` | **root:** NFS-сервер на control-plane узле (`CONTROL_HOST`) и `nfs-common` на всех узлах |
 | `scripts/load-image.sh` | **root:** импорт образа в containerd на всех узлах |
 | `scripts/deploy.sh` | развёртывание и ожидание готовности |
 | `scripts/demo.sh` | пошаговый сценарий демонстрации |
 | `scripts/teardown.sh` | удаление демо |
+| `scripts/rt-ops.py`, `scripts/rt_ops/` | реализация `deploy.sh`, `demo.sh` и `teardown.sh` (эти три — тонкие обёртки над `python3 -E scripts/rt-ops.py <команда>`; пакет на stdlib, см. [docs/developer.md, 9.4](docs/developer.md#94-пакет-scriptsrt_ops-deploy-demo-teardown)) |
 | `legacy/` | прежние `launcher_sim.py` и `redis-test.yaml`, сохранены для истории и не используются |
 
 ## Требования
@@ -102,8 +103,9 @@ flowchart TB
   `dl.astralinux.ru` при сборке.
 - Права root (sudo) на всех трёх узлах. SSH с control-plane узла на `WORKER1_HOST` и
   `WORKER2_HOST` под пользователем `SSH_USER` (по паролю или по ключу).
-- `curl`, `nc` (netcat) и `python3` на машине, где запускается `demo.sh`; `deploy.sh` читает
-  `TOTAL_WORKERS` из манифеста через `python3` с PyYAML (без них ждёт 30 воркеров).
+- `kubectl` и `python3` 3.11 или новее (только stdlib) на машине, где запускаются `deploy.sh`,
+  `demo.sh` и `teardown.sh`; `curl` и `nc` не нужны. PyYAML (`python3-yaml`) необязателен:
+  `deploy.sh` читает им `TOTAL_WORKERS` из манифеста, без него предупреждает и ждёт 30 воркеров.
 - Память: около 1,5 Gi на 30 воркеров, redis и лаунчер.
 
 ## Быстрый старт
@@ -177,14 +179,14 @@ Bootstrap предлагается только при структурной п
 Шаги `demo.sh` (время событий выводится в UTC):
 
 1. статус: `kubectl get pods -o wide`, сводка `/api/status`, `SCARD rt:workers`;
-2. `echo | nc <NODE_IP> 10001` (а также 10002 и 10003), ответ `RT-SYSTEM-OK …`;
+2. TCP-подключение к `<NODE_IP>:10001` (а также 10002 и 10003; вручную — `echo | nc <NODE_IP> 10001`), ответ `RT-SYSTEM-OK …`;
 3. удаление пода `rt-worker-001` через API; Deployment пересоздаёт его, на шине видны `stopping` и `started`;
 4. масштабирование от фактического числа (30) до 10 воркеров;
 5. масштабирование до 20 воркеров;
 6. broadcast `ping`: каждый живой воркер отвечает `pong`;
 7. broadcast `touch`: каждый живой воркер отвечает `touched` (файлы `/shared/workers/*.touch`);
 8. `ls /shared/workers` из двух подов на разных узлах: содержимое одинаковое;
-9. teardown через `scripts/teardown.sh` (с подтверждением).
+9. teardown — та же процедура, что у `scripts/teardown.sh` (с подтверждением).
 
 Ожидаемые результаты проверяются, по каждой проверке печатается `✓` или `✗`:
 
@@ -217,7 +219,7 @@ Bootstrap предлагается только при структурной п
 | Переменная | По умолчанию / источник (ключ cluster.env) | Назначение |
 |------------|--------------|------------|
 | `LAUNCHER_HOST` | `LAUNCHER_HOST`, иначе `CONTROL_IP` | узел с NodePort 10080 лаунчера |
-| `NODE_IP` | `NODE_IP`, иначе `WORKER1_IP` | узел для `nc` на NodePort 10001..10003 |
+| `NODE_IP` | `NODE_IP`, иначе `WORKER1_IP` | узел для TCP-проверки NodePort 10001..10003 |
 | `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
 | `DEMO_TEARDOWN` | `1` | `0` — не удалять демо на шаге 9 |
 | `READY_TIMEOUT` | `300` | ожидание готовности в preflight (heartbeat без bootstrap или после bootstrap), секунд |
@@ -225,6 +227,17 @@ Bootstrap предлагается только при структурной п
 | `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, секунд |
 | `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, секунд |
 | `LOG_DIR` | `/tmp` | каталог для логов лаунчера, которые сохраняет `teardown.sh` |
+
+Таймауты скриптов (`READY_TIMEOUT`, `ALIVE_WAIT`, `EVENT_WAIT`, `REPLY_WAIT` у `demo.sh`;
+`JOB_APPEAR_TIMEOUT`, `JOB_TIMEOUT`, `WORKERS_TIMEOUT`, `BOOTSTRAP_GRACE` у `deploy.sh`;
+`WAIT_TIMEOUT`, `TEARDOWN_RETRIES` у `teardown.sh`) — целые неотрицательные числа;
+арифметика вида `2*60` не принимается, ошибка выводится до обращения к кластеру.
+`deploy.sh`, `demo.sh` и `teardown.sh` понимают `-h`/`--help`; неизвестный аргумент —
+ошибка с кодом 2 (`teardown.sh` принимает только `--all`).
+
+HTTP-запросы и TCP-проверку `demo.sh` выполняет сам, поэтому в строках `$ …` для них
+печатаются описания: `$ GET /api/status (сводка)`, `$ события шины после seq N: …`,
+`$ tcp IP:P (аналог: echo | nc -w 3 IP P)`.
 
 Перед удалением `teardown.sh` сохраняет логи лаунчера в
 `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log`, а если контейнер перезапускался, то и в
@@ -241,8 +254,9 @@ Bootstrap предлагается только при структурной п
 cp cluster.env.example cluster.env   # затем впишите адреса своего стенда
 ```
 
-`cluster.env` не исполняется: `scripts/lib/config.sh` читает его построчно (скрипты
-`setup-nfs.sh` и `load-image.sh` работают от root). Формат: пустые строки,
+`cluster.env` не исполняется: `scripts/lib/config.sh` (для `setup-nfs.sh` и `load-image.sh`,
+они работают от root) и `scripts/rt_ops/clusterenv.py` (для `deploy.sh`, `demo.sh`,
+`teardown.sh`) читают его построчно по одним правилам. Формат: пустые строки,
 комментарии `#`, строки `KEY=value` (пробелы вокруг `=` допустимы; значение с
 пробелами — в `"..."` или `'...'`, содержимое берётся буквально, `$VAR` и `$(...)`
 не раскрываются). Принимаются только ключи из таблиц ниже; неизвестный ключ или
@@ -270,7 +284,7 @@ cp cluster.env.example cluster.env   # затем впишите адреса с
 |------------|--------------|---------|------------|
 | `NFS_SERVER` | `CONTROL_IP` | `deploy.sh` | NFS-сервер для PV `rt-shared-pv` |
 | `LAUNCHER_HOST` | `CONTROL_IP` | `deploy.sh`, `demo.sh`, `teardown.sh` | узел, на котором вызывается NodePort 10080 лаунчера (API и дашборд) |
-| `NODE_IP` | `WORKER1_IP` | `demo.sh` | узел для `nc` на NodePort 10001..10003 |
+| `NODE_IP` | `WORKER1_IP` | `demo.sh` | узел для TCP-проверки NodePort 10001..10003 |
 | `NODES` | `"WORKER1_HOST WORKER2_HOST"` | `setup-nfs.sh`, `load-image.sh` | удалённые узлы для ssh/scp |
 
 Какие значения нужны скриптам (источник — ключ cluster.env или переменная окружения):
@@ -379,6 +393,8 @@ curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"p
 | Лаунчер в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`; проверьте RBAC и env |
 | Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` (увеличение) → 409 «шина не развёрнута», broadcast → 503 «шина недоступна… Если шина не развёрнута, выполните POST /api/bootstrap» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/bootstrap`. `demo.sh` предлагает это сам |
 | `demo.sh` завершился с кодом 1 | в конце вывода есть строка `Проверок: N, ошибок: M` и список `✗`; разберите шаги, отмеченные `✗` |
+| `ОШИБКА: … должно быть целым числом секунд, получено '…'` | таймаут скрипта задан не целым числом (например, `2*60`); укажите `120` |
+| `ОШИБКА: python3 не найден в PATH (нужен Python >= 3.11)` | `deploy.sh`, `demo.sh` и `teardown.sh` работают через `python3` 3.11+; установите его |
 | Нужны логи лаунчера после teardown | `teardown.sh` сохраняет их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` |
 | В `events.log` NUL-байты или пропавшие строки | так было до блокировки записей (`fcntl.lockf`). Старый файл можно очистить: `sudo truncate -s0 <NFS_PATH>/events.log` (bus-initializer его только дописывает) |
 
@@ -389,10 +405,10 @@ python3 -m unittest discover -s tests       # unit-тесты (stdlib, без к
 # HTTP-тесты (tests/test_http.py) требуют flask и на хосте пропускаются; в образе
 # выполняются все тесты:
 docker run --rm -v "$PWD:/src" -w /src rt-demo:1.0 python3 -m unittest discover -s tests
-~/.local/bin/ruff check app tests           # PEP 8, docstring, аннотации
-~/.local/bin/ruff format --check app tests
-python3 -m mypy -p rt_demo                  # mypy strict
-python3 -m mypy tests
+~/.local/bin/ruff check app tests scripts           # PEP 8, docstring, аннотации
+~/.local/bin/ruff format --check app tests scripts
+python3 -m mypy -p rt_demo && python3 -m mypy -p rt_ops   # mypy strict
+python3 -m mypy tests scripts/rt-ops.py
 ```
 
 Пакеты redis, kubernetes и flask на хосте не нужны: код импортирует их лениво. Правила

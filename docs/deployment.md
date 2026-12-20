@@ -61,10 +61,19 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
 - Пользователь, запускающий `build-image.sh`, должен входить в группу `docker`.
 - Пользователь, запускающий `deploy.sh`, `demo.sh` и `teardown.sh`, должен иметь
   настроенный `kubectl` (`~/.kube/config`). root для этих скриптов не нужен.
-- На машине, где запускается `demo.sh`: `curl`, `nc` (netcat), `python3`.
-  `deploy.sh` и `teardown.sh` используют `curl`. `deploy.sh` читает
-  `TOTAL_WORKERS` из `k8s/30-launcher.yaml` через `python3` с модулем PyYAML
-  (`python3-yaml`); без них он предупреждает и ждёт 30 воркеров.
+- На машине, где запускаются `deploy.sh`, `demo.sh` и `teardown.sh`: `kubectl` и
+  `python3` версии 3.11 или новее. Скрипты — тонкие обёртки над
+  `python3 -E scripts/rt-ops.py <команда>` (пакет `scripts/rt_ops`, только
+  stdlib): HTTP-запросы к лаунчеру выполняет `urllib`, проверку TCP — `socket`,
+  поэтому `curl` и `nc` (netcat) не нужны. Модуль PyYAML (`python3-yaml`)
+  необязателен: `deploy.sh` читает им `TOTAL_WORKERS` из
+  `k8s/30-launcher.yaml`, а без него предупреждает (`… (нет PyYAML, ошибка
+  разбора YAML или значения нет в файле) …`) и ждёт 30 воркеров.
+- Все три скрипта принимают `-h`/`--help` (справка, код 0, `cluster.env` не
+  нужен). Неизвестный аргумент — ошибка с кодом 2 до обращения к кластеру:
+  `ОШИБКА: неизвестный аргумент: X (допустимо: -h, --help)` у `deploy.sh` и
+  `demo.sh`, `ОШИБКА: неизвестный аргумент: X (допустимо: --all)` у
+  `teardown.sh`. Bash-версии лишние аргументы молча игнорировали.
 
 ### 1.3. Ресурсы
 
@@ -165,8 +174,9 @@ $EDITOR cluster.env
 ```
 
 `cluster.env` не хранится в git (`.gitignore`). Встроенных значений по
-умолчанию для хостов и IP нет. `cluster.env` не исполняется: `scripts/lib/config.sh` читает его построчно (скрипты
-`setup-nfs.sh` и `load-image.sh` работают от root). Формат: пустые строки,
+умолчанию для хостов и IP нет. `cluster.env` не исполняется: `scripts/lib/config.sh` (для
+`setup-nfs.sh` и `load-image.sh`, они работают от root) и `scripts/rt_ops/clusterenv.py`
+(для `deploy.sh`, `demo.sh`, `teardown.sh`) читают его построчно по одним правилам. Формат: пустые строки,
 комментарии `#`, строки `KEY=value` (пробелы вокруг `=` допустимы; значение с
 пробелами — в `"..."` или `'...'`, содержимое берётся буквально, `$VAR` и `$(...)`
 не раскрываются). Принимаются только ключи из таблиц ниже; неизвестный ключ или
@@ -192,7 +202,7 @@ $EDITOR cluster.env
 |------------|--------------|----------------|
 | `NFS_SERVER` | `CONTROL_IP` | `deploy.sh` (PV `rt-shared-pv`) |
 | `LAUNCHER_HOST` | `CONTROL_IP` | `deploy.sh`, `demo.sh`, `teardown.sh` |
-| `NODE_IP` | `WORKER1_IP` | `demo.sh` (`nc` на NodePort 10001..10003) |
+| `NODE_IP` | `WORKER1_IP` | `demo.sh` (TCP-проверка NodePort 10001..10003) |
 | `NODES` | `"WORKER1_HOST WORKER2_HOST"` | `setup-nfs.sh`, `load-image.sh` (удалённые узлы) |
 
 Какие значения обязательны:
@@ -378,8 +388,8 @@ scripts/deploy.sh
    старую привязку командой
    `kubectl patch pv rt-shared-pv --type=merge -p '{"spec":{"claimRef":null}}'`.
 4. **Применение манифестов:** `kubectl apply -f k8s/00-namespace.yaml`, затем
-   `k8s/10-shared-storage.yaml` с подстановкой `NFS_SERVER`/`NFS_PATH` (через
-   `sed` в `kubectl apply -f -`; сам файл не меняется), затем остальные файлы
+   `k8s/10-shared-storage.yaml` с подстановкой `NFS_SERVER`/`NFS_PATH` (текст
+   с подстановкой подаётся на stdin `kubectl apply -f -`; сам файл не меняется), затем остальные файлы
    `k8s/*.yaml` (`20-rbac`, `30-launcher`, `40-networkpolicy`). До подстановки
    проверяется шаблон: ровно по одной строке `server: __NFS_SERVER__` и
    `path: __NFS_PATH__` и никаких других плейсхолдеров `__NFS_*` вне комментариев;
@@ -409,7 +419,7 @@ scripts/deploy.sh
 
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
-| `TOTAL_WORKERS` | значение env `TOTAL_WORKERS` контейнера `launcher` из `k8s/30-launcher.yaml` (YAML разбирается `python3` + PyYAML, порядок ключей не важен), иначе 30 | сколько Deployment'ов воркеров ждать; целое 0..200, иначе ошибка до любых действий |
+| `TOTAL_WORKERS` | значение env `TOTAL_WORKERS` контейнера `launcher` из `k8s/30-launcher.yaml` (YAML разбирается PyYAML, порядок ключей не важен), иначе 30 (нет PyYAML — предупреждение) | сколько Deployment'ов воркеров ждать; целое 0..200, иначе ошибка до любых действий |
 | `LAUNCHER_HOST` | ключ `LAUNCHER_HOST`, иначе `CONTROL_IP` из `cluster.env` | узел для вызова API и ссылки на дашборд |
 | `NFS_SERVER` | ключ `NFS_SERVER`, иначе `CONTROL_IP` из `cluster.env` | NFS-сервер PV `rt-shared-pv` (IP или имя узла) |
 | `NFS_PATH` | ключ `NFS_PATH` из `cluster.env` | экспортируемый каталог (абсолютный путь из `[A-Za-z0-9._/-]`) |
@@ -417,6 +427,13 @@ scripts/deploy.sh
 | `JOB_TIMEOUT` | 300 | ожидание завершения Job, с |
 | `WORKERS_TIMEOUT` | 300 | ожидание создания воркеров, с |
 | `BOOTSTRAP_GRACE` | 20 | через сколько секунд без Job вызвать `POST /api/bootstrap` |
+
+Таймауты (`JOB_APPEAR_TIMEOUT`, `JOB_TIMEOUT`, `WORKERS_TIMEOUT`,
+`BOOTSTRAP_GRACE`) — целые неотрицательные числа секунд; пустое значение — значение
+по умолчанию. Они проверяются до обращения к кластеру: иное значение — ошибка
+`ОШИБКА: JOB_TIMEOUT должно быть целым числом секунд, получено '2*60'` и код 1.
+Bash-арифметика вида `2*60`, которую принимала bash-версия скрипта, больше не
+работает. То же относится к таймаутам `demo.sh` (5.1) и `teardown.sh` (8).
 
 Обычно `NFS_SERVER` и `NFS_PATH` берутся из `cluster.env`; переменной окружения их
 можно переопределить на один запуск (например, `NFS_SERVER=10.0.0.5
@@ -522,14 +539,15 @@ Ready, шина недоступна, Deployment'ов воркеров не `tot
 **Шаги:**
 
 1. статус: поды, сводка `/api/status`, `SCARD rt:workers`;
-2. `nc` на NodePort 10001..10003;
+2. TCP-подключение к NodePort 10001..10003 (строка `RT-SYSTEM-OK …`);
 3. удаление пода `rt-worker-001` и его пересоздание;
 4. масштабирование до 10;
 5. масштабирование до 20;
 6. broadcast `ping`;
 7. broadcast `touch`;
 8. `ls /shared/workers` из подов на двух разных узлах;
-9. teardown через `scripts/teardown.sh`.
+9. teardown: та же процедура, что у `scripts/teardown.sh`, в том же процессе
+   (код выхода — как у `teardown.sh`).
 
 **Проверки.** По каждой проверке печатается `✓` или `✗`:
 
@@ -571,17 +589,33 @@ Ready, шина недоступна, Deployment'ов воркеров не `tot
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
 | `LAUNCHER_HOST` | ключ `LAUNCHER_HOST`, иначе `CONTROL_IP` из `cluster.env` | узел с NodePort 10080 лаунчера |
-| `NODE_IP` | ключ `NODE_IP`, иначе `WORKER1_IP` из `cluster.env` | узел для `nc` на NodePort 10001..10003 |
+| `NODE_IP` | ключ `NODE_IP`, иначе `WORKER1_IP` из `cluster.env` | узел для TCP-проверки NodePort 10001..10003 |
 | `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
 | `DEMO_TEARDOWN` | `1` | `0` — пропустить teardown на шаге 9 |
 | `READY_TIMEOUT` | `300` | ожидание готовности в preflight (heartbeat без bootstrap или после bootstrap), секунд |
 | `ALIVE_WAIT` | `60` | ожидание heartbeat от воркеров после масштабирования и перед broadcast на шагах 6–7, секунд |
 | `EVENT_WAIT` | `30` | ожидание `stopping`/`started` на шаге 3, секунд |
 | `REPLY_WAIT` | `10` | ожидание `pong`/`touched` на шагах 6–7, секунд |
-| `LOG_DIR` | `/tmp` | передаётся в `teardown.sh`: каталог для логов лаунчера |
+| `LOG_DIR` | `/tmp` | для teardown на шаге 9: каталог для логов лаунчера |
 
-Без кластера `demo.sh` и `teardown.sh` можно проверить stub-тестом
-`tests/scripts/test_demo_stub.sh` (см. [developer.md, раздел 9](developer.md#9-тестирование)).
+Таймауты (`READY_TIMEOUT`, `ALIVE_WAIT`, `EVENT_WAIT`, `REPLY_WAIT`) — целые
+неотрицательные числа секунд (как у `deploy.sh`, см. 4.1); иное значение —
+ошибка до обращения к кластеру.
+
+Строки `$ …` показывают выполняемые команды. Для `kubectl` и `redis-cli` это
+настоящие команды; HTTP-запросы и TCP-проверку скрипт выполняет сам (без `curl`
+и `nc`), поэтому для них печатаются описания:
+
+| Строка | Что делается | Ручной аналог |
+|--------|--------------|---------------|
+| `$ GET /api/status (сводка)` | сводка `/api/status` | `curl -s http://<LAUNCHER_HOST>:10080/api/status` |
+| `$ события шины после seq N: <типы> <воркер>` | новые события из `/api/status` → `events` с `seq` больше N (`-`, если база не получена) | то же, поле `events` |
+| `$ tcp IP:P (аналог: echo \| nc -w 3 IP P)` | TCP-подключение, отправка перевода строки, чтение ответа (таймаут 3 с) | `echo \| nc -w 3 IP P` |
+| `$ post /api/… {…}` | `POST` с заголовком `X-RT-Demo: 1` | `curl -X POST -H 'X-RT-Demo: 1' …` |
+
+Без кластера `deploy.sh`, `demo.sh` и `teardown.sh` проверяются unit-тестами
+`tests/test_ops_*.py` (`python3 -m unittest discover -s tests`, см.
+[developer.md, раздел 9](developer.md#9-тестирование)).
 
 ---
 
@@ -723,8 +757,8 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
    Если контейнер перезапускался, логи предыдущего (`--previous`) сохраняются
    в `rt-launcher-<время UTC>-previous.log`. Иначе логи пропали бы вместе с
    namespace. Если сохранить не удалось, выводится только предупреждение.
-1. `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/teardown`
-   (таймаут 90 с). Лаунчер отменяет идущий bootstrap и **ждёт, пока его поток
+1. `POST http://<LAUNCHER_HOST>:10080/api/teardown` с заголовком `X-RT-Demo: 1`
+   (таймаут 90 с; вручную — `curl -X POST -H 'X-RT-Demo: 1' …`). Лаунчер отменяет идущий bootstrap и **ждёт, пока его поток
    остановится** (до 60 с; bootstrap проверяет отмену между шагами и при каждом
    опросе в ожиданиях, раз в 2 с). Только после этого он удаляет все
    Deployment, Service и Job с меткой `app.kubernetes.io/part-of=rt-demo`,
@@ -748,6 +782,10 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
 Переменные: `LAUNCHER_HOST` (ключ `LAUNCHER_HOST`, иначе `CONTROL_IP` из `cluster.env`), `WAIT_TIMEOUT` (с,
 по умолчанию 180), `TEARDOWN_RETRIES` (попыток `POST /api/teardown` при `409`,
 по умолчанию 3), `LOG_DIR` (каталог для логов лаунчера, по умолчанию `/tmp`).
+`WAIT_TIMEOUT` и `TEARDOWN_RETRIES` — целые неотрицательные числа, иначе ошибка
+до обращения к кластеру (см. 4.1). Допустимый аргумент только `--all`
+(и `-h`/`--help`); другой — ошибка
+`ОШИБКА: неизвестный аргумент: X (допустимо: --all)` и код 2.
 
 **Данные.** У PV задано `persistentVolumeReclaimPolicy: Retain`, поэтому файлы
 в `NFS_PATH` на NFS-сервере (`events.log`, `workers/*.log`,
@@ -810,13 +848,16 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli SUBSCRIBE rt:events   # 
 | `/api/status`: `bootstrap.phase = error` | Текст ошибки находится в `bootstrap.error` и на дашборде. Устраните причину и выполните `POST /api/bootstrap` (кнопка «Развернуть») |
 | Лаунчер в `CrashLoopBackOff` | Смотрите `kubectl -n rt-system logs deploy/rt-launcher --previous`. Проверьте RBAC (`k8s/20-rbac.yaml`) и env-переменные: некорректное значение или нарушение ограничений (раздел 7, например `TOTAL_WORKERS` > 200 или порты воркеров вне `NODE_PORT_MIN…NODE_PORT_MAX`) даёт `ValueError` с именем переменной при старте |
 | В `/api/status` поле `k8s_error` содержит `403 Forbidden` | Не хватает прав у ServiceAccount `rt-launcher`. Выполните `kubectl apply -f k8s/20-rbac.yaml` |
-| `nc` не отвечает | `kubectl -n rt-system get svc`: должны быть `rt-worker-001..003` с NodePort 10001–10003. Проверьте, что под воркера Running |
+| `nc` (или шаг 2 `demo.sh`) не отвечает | `kubectl -n rt-system get svc`: должны быть `rt-worker-001..003` с NodePort 10001–10003. Проверьте, что под воркера Running |
 | Ответ `nc` содержит `bus=down` | Воркер не достучался до Redis. Проверьте `kubectl -n rt-system get pods -l app=redis-bus`. Воркер переподключается сам |
 | На дашборде «Шина: недоступна: …» | Смотрите `kubectl -n rt-system get pods -l app=redis-bus`. Воркеры и лаунчер переподключаются к шине автоматически |
 | Шина `down` (на дашборде «недоступна»), живых по heartbeat 0, `bootstrap.phase` = `torn-down` (или `kubectl -n rt-system get deploy redis-bus` → `NotFound`) | Шину удалил teardown (`POST /api/teardown`, кнопка «Удалить всё»). Выполните `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/bootstrap` (кнопка «Развернуть»). `demo.sh` в preflight предлагает это сам |
 | `POST /api/workers` → `409` «шина не развёрнута, выполните POST /api/bootstrap» | Нет Deployment `redis-bus`, а запрос создал бы воркеров: без шины они не создаются (ничего не создаётся и не удаляется). Уменьшение без шины разрешено. Выполните `POST /api/bootstrap` |
 | `POST /api/bus/broadcast` → 503 «шина недоступна: … Если шина не развёрнута, выполните POST /api/bootstrap» | Шина недоступна. Причины те же, что в двух предыдущих строках |
 | `demo.sh` завершился с кодом 1 | Были проваленные проверки (`✗`) или preflight не дождался готовности. Список `✗` — в конце вывода после `Проверок: N, ошибок: M` |
+| `ОШИБКА: python3 не найден в PATH (нужен Python >= 3.11)` | `deploy.sh`, `demo.sh` и `teardown.sh` выполняются через `python3` (3.11 или новее). Установите `python3` из репозитория Astra (см. 1.2) |
+| `ОШИБКА: <ПЕРЕМЕННАЯ> должно быть целым числом секунд, получено '…'` | Таймауты скриптов — целые неотрицательные числа без арифметики: `JOB_TIMEOUT=120`, а не `2*60` (см. 4.1) |
+| `ОШИБКА: неизвестный аргумент: …` (код 2) | Лишний аргумент скрипта. `deploy.sh` и `demo.sh` аргументов не принимают, `teardown.sh` — только `--all`; справка — `-h`/`--help` |
 | Логи лаунчера нужны после teardown | `teardown.sh` сохранил их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` (и `…-previous.log`) |
 | В `<NFS_PATH>/events.log` NUL-байты, пропавшие строки | Файл записан версией без блокировки записей. Очистите: `sudo truncate -s0 <NFS_PATH>/events.log` (раздел [8](#8-удаление)) |
 | Изменяющий запрос (`curl -X POST …`) → `403` «изменяющий запрос требует заголовок X-RT-Demo: 1» | Добавьте `-H 'X-RT-Demo: 1'` (раздел [10](#10-безопасность)) |
