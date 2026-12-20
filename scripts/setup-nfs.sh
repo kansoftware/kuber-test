@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# Общая папка для pod'ов rt-demo: NFS-сервер на astra-58550 + nfs-common на всех узлах.
+# Общая папка для pod'ов rt-demo: NFS-сервер на control-plane узле (CONTROL_HOST)
+# + nfs-common на всех узлах.
 #
-# Запуск (на astra-58550):
+# Запуск (на control-plane узле, CONTROL_HOST):
 #   sudo scripts/setup-nfs.sh
 #
+# Значения берутся из cluster.env (см. scripts/lib/config.sh); переменная окружения
+# имеет приоритет над файлом. Встроенных значений по умолчанию для адресов нет:
+# если значение не задано, скрипт завершается с ошибкой до изменения системы.
+# Под sudo по умолчанию читается <repo>/cluster.env: sudo без -E не передаёт
+# RT_CONFIG из окружения пользователя. Другой файл: sudo RT_CONFIG=/путь/cluster.env
+# scripts/setup-nfs.sh (или sudo -E при экспортированном RT_CONFIG).
+#
 # Переменные (можно переопределить: sudo NODES="..." scripts/setup-nfs.sh):
-#   EXPORT_DIR — экспортируемый каталог (по умолчанию /srv/rt-shared)
-#   EXPORT_NET — сеть клиентов (по умолчанию 192.168.122.0/24)
-#   NODES      — удалённые узлы (по умолчанию "astra-worker1 astra-worker2")
-#   SSH_USER   — пользователь для ssh на узлы (по умолчанию $SUDO_USER, иначе kan)
+#   EXPORT_DIR — экспортируемый каталог (по умолчанию NFS_PATH из cluster.env)
+#   EXPORT_NET — сеть клиентов (по умолчанию NFS_NET из cluster.env)
+#   NODES      — удалённые узлы (по умолчанию "WORKER1_HOST WORKER2_HOST" из cluster.env)
+#   SSH_USER   — пользователь для ssh на узлы (по умолчанию SSH_USER из cluster.env,
+#                иначе $SUDO_USER)
 #
 # Локальный узел настраивается без ssh. На удалённых узлах выполняется
 # `ssh -t ... sudo apt-get update && sudo apt-get install -y nfs-common`
@@ -16,10 +25,15 @@
 # Повторный запуск безопасен: строка экспорта добавляется только один раз.
 set -euo pipefail
 
-EXPORT_DIR="${EXPORT_DIR:-/srv/rt-shared}"
-EXPORT_NET="${EXPORT_NET:-192.168.122.0/24}"
-NODES="${NODES:-astra-worker1 astra-worker2}"
-SSH_USER="${SSH_USER:-${SUDO_USER:-kan}}"
+# shellcheck source=lib/config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
+rt_load_config
+SSH_USER="${SSH_USER:-${SUDO_USER:-}}"
+EXPORT_DIR="${EXPORT_DIR:-${NFS_PATH:-}}"
+EXPORT_NET="${EXPORT_NET:-${NFS_NET:-}}"
+rt_require SSH_USER NODES EXPORT_DIR EXPORT_NET
+rt_validate
+
 EXPORT_LINE="${EXPORT_DIR} ${EXPORT_NET}(rw,sync,no_subtree_check,no_root_squash)"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -77,7 +91,7 @@ systemctl enable --now "$NFS_SERVICE"
 exportfs -ra
 
 for node in $NODES; do
-    if [ "$node" = "$LOCAL_HOST" ] || [ "$node" = "$(hostname)" ]; then
+    if rt_is_local_node "$node"; then
         echo ">>> $node — локальный узел, nfs-common уже установлен"
         continue
     fi

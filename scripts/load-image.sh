@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 # Импорт образа rt-demo в containerd (namespace k8s.io) на всех узлах кластера.
 #
-# Запуск (на astra-58550, где есть docker и собран образ):
+# Запуск (на control-plane узле, CONTROL_HOST, где есть docker и собран образ):
 #   sudo scripts/load-image.sh
+#
+# Узлы и пользователь ssh берутся из cluster.env (см. scripts/lib/config.sh);
+# переменная окружения имеет приоритет над файлом. Встроенных значений по умолчанию
+# для адресов нет: если значение не задано, скрипт завершается с ошибкой до
+# обращения к узлам. Под sudo по умолчанию читается <repo>/cluster.env: sudo без -E
+# не передаёт RT_CONFIG из окружения пользователя. Другой файл:
+# sudo RT_CONFIG=/путь/cluster.env scripts/load-image.sh (или sudo -E при
+# экспортированном RT_CONFIG).
 #
 # Переменные (можно переопределить: sudo IMAGE=... NODES="..." scripts/load-image.sh):
 #   IMAGE     — образ docker (по умолчанию rt-demo:1.0)
-#   NODES     — удалённые узлы (по умолчанию "astra-worker1 astra-worker2")
-#   SSH_USER  — пользователь для ssh/scp на узлы (по умолчанию $SUDO_USER, иначе kan)
+#   NODES     — удалённые узлы (по умолчанию "WORKER1_HOST WORKER2_HOST" из cluster.env)
+#   SSH_USER  — пользователь для ssh/scp на узлы (по умолчанию SSH_USER из cluster.env,
+#               иначе $SUDO_USER)
 #   CONTAINERD_ADDRESS — сокет containerd, который использует kubelet
 #               (по умолчанию /run/containerd/containerd.sock). Адрес задаётся
 #               явно: ctr из пакета k3s по умолчанию ищет /run/k3s/containerd/...
@@ -23,9 +32,14 @@
 # Повторный запуск безопасен: ctr import просто перезаписывает образ.
 set -euo pipefail
 
+# shellcheck source=lib/config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
+rt_load_config
+SSH_USER="${SSH_USER:-${SUDO_USER:-}}"
+rt_require SSH_USER NODES
+rt_validate
+
 IMAGE="${IMAGE:-rt-demo:1.0}"
-NODES="${NODES:-astra-worker1 astra-worker2}"
-SSH_USER="${SSH_USER:-${SUDO_USER:-kan}}"
 REMOTE_TAR="${REMOTE_TAR:-/tmp/rt-demo-image.tar}"
 CONTAINERD_ADDRESS="${CONTAINERD_ADDRESS:-/run/containerd/containerd.sock}"
 # Команда ctr с явным сокетом и namespace kubelet'а: массив — для локального
@@ -84,7 +98,7 @@ docker save "$IMAGE" | "${CTR[@]}" images import -
 TAR="$WORKDIR/rt-demo-image.tar"
 remote_nodes=()
 for node in $NODES; do
-    if [ "$node" = "$LOCAL_HOST" ] || [ "$node" = "$(hostname)" ]; then
+    if rt_is_local_node "$node"; then
         echo ">>> $node — локальный узел, уже обработан"
         continue
     fi
