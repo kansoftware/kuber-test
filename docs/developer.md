@@ -12,7 +12,7 @@
 4. [Протокол Redis-шины](#4-протокол-redis-шины)
 5. [Метки, селекторы и манифесты Kubernetes](#5-метки-селекторы-и-манифесты-kubernetes)
 6. [RBAC](#6-rbac)
-7. [HTTP API launcher'а](#7-http-api-launcherа)
+7. [HTTP API лаунчера](#7-http-api-лаунчера)
 8. [Потоки и синхронизация](#8-потоки-и-синхронизация)
 9. [Тестирование](#9-тестирование)
 10. [Качество кода](#10-качество-кода)
@@ -28,10 +28,10 @@
 
 | Роль | Команда контейнера | Кто создаёт |
 |------|--------------------|-------------|
-| launcher | `python3 -m rt_demo.launcher` | `k8s/30-launcher.yaml` (`kubectl apply`) |
-| Redis-шина | `redis-server --bind 0.0.0.0 --port 6379 --protected-mode no --save "" --appendonly no` | launcher |
-| bus-initializer | `python3 -m rt_demo.bus_init` | launcher (Job) |
-| worker | `python3 -m rt_demo.worker` | launcher (Deployment на каждого worker'а) |
+| лаунчер | `python3 -m rt_demo.launcher` | `k8s/30-launcher.yaml` (`kubectl apply`) |
+| Redis-шина | `redis-server --bind 0.0.0.0 --port 6379 --protected-mode no --save "" --appendonly no` | лаунчер |
+| bus-initializer | `python3 -m rt_demo.bus_init` | лаунчер (Job) |
+| воркер | `python3 -m rt_demo.worker` | лаунчер (Deployment на каждого воркера) |
 
 ### 1.1. Компоненты
 
@@ -42,7 +42,7 @@ flowchart TB
 
     subgraph ns["namespace rt-system"]
         SVC_L["Service rt-launcher<br/>NodePort 10080 → 8080"] --> L
-        subgraph L["pod rt-launcher (rt_demo.launcher)"]
+        subgraph L["под rt-launcher (rt_demo.launcher)"]
             FL["Flask: API + dashboard.render"]
             LG["Launcher<br/>bootstrap / scale / teardown"]
             K8["K8sOps<br/>(kubernetes.client)"]
@@ -60,7 +60,7 @@ flowchart TB
     PV[("PV rt-shared-pv<br/>NFS 192.168.122.60:/srv/rt-shared")]
 
     K8 -- "REST (ServiceAccount rt-launcher)" --> API
-    API -. "создаёт pod'ы" .-> R & J & W
+    API -. "создаёт поды" .-> R & J & W
     J -- "DEL rt:*, SET rt:bus:ready,<br/>PUBLISH bus-ready" --> R
     W -- "SADD/HSET/SET hb,<br/>PUBLISH rt:events,<br/>SUBSCRIBE rt:commands" --> R
     LG -- "PUBLISH rt:commands,<br/>SCAN rt:hb:*" --> R
@@ -96,7 +96,7 @@ sequenceDiagram
         L->>K: get Job
     end
     L->>K: create Job bus-initializer
-    K->>J: pod
+    K->>J: под
     J->>R: PING (каждые 2 с, до 120 с)
     J->>R: SCAN rt:* → DEL, SET rt:bus:ready 1
     J->>R: PUBLISH rt:events {"type":"bus-ready",...}
@@ -108,7 +108,7 @@ sequenceDiagram
     loop пачки по BATCH_SIZE, пауза BATCH_DELAY_SEC
         L->>K: ensure(Deployment rt-worker-i), ensure(Service rt-worker-i) для i ≤ PORT_WORKERS
     end
-    K->>W: pod'ы
+    K->>W: поды
     W->>R: SADD rt:workers, HSET rt:worker:<name>, PUBLISH started
     loop каждые 5 с
         W->>R: SADD/HSET (повторная регистрация), SET rt:hb:<name> EX 15
@@ -133,7 +133,7 @@ sequenceDiagram
 │   ├── common.py           константы шины, протоколы Redis, события, логи
 │   ├── manifests.py        чистые функции → манифесты Kubernetes (dict)
 │   ├── bus_init.py         процесс Job bus-initializer
-│   ├── worker.py           процесс worker'а
+│   ├── worker.py           процесс воркера
 │   ├── launcher.py         оркестратор: K8sOps, Launcher, Flask API
 │   └── dashboard.py        HTML-дашборд (чистая функция status → html)
 ├── tests/                  unittest: fakes.py, _path.py, test_*.py;
@@ -176,7 +176,7 @@ flowchart LR
 
 Назначение: неизменяемые настройки из переменных окружения.
 
-- `MAX_WORKERS = 200` — предел числа worker'ов, единственное определение
+- `MAX_WORKERS = 200` — предел числа воркеров, единственное определение
   (его импортирует `launcher` для `validate_count`); `MAX_PORT = 65535`.
 - `Config` — `@dataclass(frozen=True)` с полями `namespace`, `image`,
   `total_workers`, `batch_size`, `batch_delay_sec`, `port_workers`,
@@ -227,7 +227,7 @@ flowchart LR
   `os.path.abspath(path)` (сам словарь защищён отдельным маленьким замком).
   Замок свой для каждого файла, чтобы зависшая запись в один файл (например,
   `events.log` на NFS) не блокировала запись в другой (`worker.log`).
-  Зачем: в `events.log` одновременно пишут pod'ы с разных узлов, а `O_APPEND`
+  Зачем: в `events.log` одновременно пишут поды с разных узлов, а `O_APPEND`
   на NFS не атомарен между клиентами — каждый клиент сам вычисляет конец
   файла, и параллельные записи затирают друг друга (NUL-байты, пропавшие
   строки). Блокировки NFSv4 встроены в протокол и действуют между клиентами
@@ -243,7 +243,7 @@ flowchart LR
 ### 3.3. `manifests.py`
 
 Назначение: **чистые** функции `Config → dict` (тип `Manifest = dict[str,
-Any]`), которые строят манифесты объектов, создаваемых launcher'ом. Модуль не
+Any]`), которые строят манифесты объектов, создаваемых лаунчером. Модуль не
 импортирует `kubernetes`, поэтому манифесты проверяются тестами без кластера.
 
 - Константы меток и имён: `PART_OF_KEY/VALUE`, `ROLE_KEY`, `ROLE_*`,
@@ -257,17 +257,17 @@ Any]`), которые строят манифесты объектов, соз�
 - `worker_name(i)` → `rt-worker-%03d` (`i ≥ 1`, иначе `ValueError`);
   `has_port(cfg, i)` — `1 ≤ i ≤ PORT_WORKERS`; `worker_port(cfg, i)` →
   `BASE_PORT + i` или 0.
-- `worker_deployment(cfg, i)` — Deployment worker'а: env `WORKER_NAME`,
+- `worker_deployment(cfg, i)` — Deployment воркера: env `WORKER_NAME`,
   `LISTEN_PORT`, `REDIS_HOST/PORT`, `SHARED_DIR`, `POD_NAME`, `NODE_NAME`;
   requests `cpu 10m / memory 32Mi`, limit `memory 128Mi`; tolerations
-  `node.kubernetes.io/not-ready` и `unreachable` (NoExecute, 10 с), чтобы pod'ы
-  упавшего узла быстрее переезжали; `containerPort`, только если у worker'а
+  `node.kubernetes.io/not-ready` и `unreachable` (NoExecute, 10 с), чтобы поды
+  упавшего узла быстрее переезжали; `containerPort`, только если у воркера
   есть порт.
 - `worker_service(cfg, i)` — Service NodePort (`port = targetPort = nodePort =
   BASE_PORT + i`) или `None`.
 
 Во всех контейнерах `imagePullPolicy: Never` и `securityContext:
-{allowPrivilegeEscalation: false}` (`_security_context()`; у launcher'а то же
+{allowPrivilegeEscalation: false}` (`_security_context()`; у лаунчера то же
 задано в `k8s/30-launcher.yaml`). `readOnlyRootFilesystem` не задаётся: на
 кластере не проверялся (возможное усиление, см.
 [deployment.md, раздел 10](deployment.md#10-безопасность)).
@@ -283,7 +283,7 @@ Any]`), которые строят манифесты объектов, соз�
 - `prepare_shared(shared_dir, pod, node)` создаёт `<shared>/workers/` и
   дописывает строку `bus initialized` в `<shared>/events.log`.
 - `main(env, redis_factory, sleep, clock)` возвращает код выхода: 0 при
-  успехе, 1 при таймауте PING (Job перезапустит pod).
+  успехе, 1 при таймауте PING (Job перезапустит под).
 - `_on_sigterm` завершает процесс с кодом 1. Процесс работает как PID 1 в
   контейнере, и без обработчика SIGTERM был бы проигнорирован.
 
@@ -292,7 +292,7 @@ Any]`), которые строят манифесты объектов, соз�
 
 ### 3.5. `worker.py`
 
-Назначение: процесс worker'а.
+Назначение: процесс воркера.
 
 - `parse_command(payload)` принимает JSON `{"cmd": "ping"|"touch"}` или голую
   строку `ping`/`touch` (str или bytes); для всего остального возвращает
@@ -300,7 +300,7 @@ Any]`), которые строят манифесты объектов, соз�
 - `Worker(name, pod, node, shared_dir, redis)`:
   - `register()` — идемпотентная регистрация (`SADD`, `HSET`); `started`
     публикуется, только если `SADD` вернул 1. Метод вызывается при старте и на
-    каждом heartbeat, поэтому worker восстанавливает регистрацию после
+    каждом heartbeat, поэтому воркер восстанавливает регистрацию после
     перезапуска Redis или очистки `rt:*` bus-initializer'ом. Ошибки шины не
     пробрасываются (`registered = False`, возвращает `False`).
   - `start()` создаёт `workers/`, пишет `started` в `events.log`, вызывает
@@ -345,7 +345,7 @@ Any]`), которые строят манифесты объектов, соз�
   может держать внутренний Lock `Event` внутри `stop.wait()`, и прямой вызов
   привёл бы к самоблокировке.
 
-Недоступность Redis не роняет worker: запись в общую папку продолжается,
+Недоступность Redis не роняет воркер: запись в общую папку продолжается,
 регистрация и подписка повторяются.
 
 ### 3.6. `launcher.py`
@@ -355,10 +355,10 @@ Any]`), которые строят манифесты объектов, соз�
 | Группа | Состав |
 |--------|--------|
 | Исключения | `K8sApiError(status, reason)`, `BadRequestError(ValueError)`, `ForbiddenError(Exception)`, `NotFoundError(LookupError)`, `ConflictError(RuntimeError)`, `CancelledError(RuntimeError)`; `ERROR_STATUS`, `http_status()`, `error_message()` |
-| CSRF | `CSRF_HEADER = "X-RT-Demo"`, `CSRF_VALUE = "1"`, `SAFE_METHODS = {GET, HEAD, OPTIONS}`; `csrf_error(method, header)` — чистая функция: текст ошибки 403 или `None` ([раздел 7](#7-http-api-launcherа)) |
+| CSRF | `CSRF_HEADER = "X-RT-Demo"`, `CSRF_VALUE = "1"`, `SAFE_METHODS = {GET, HEAD, OPTIONS}`; `csrf_error(method, header)` — чистая функция: текст ошибки 403 или `None` ([раздел 7](#7-http-api-лаунчера)) |
 | Чистые функции | `parse_worker_index(name)` (`rt-worker-(\d{3,})` → int ≥ 1 или None), `plan_scale(existing, count)` → (номера для создания по возрастанию, имена для удаления по убыванию), `batches(items, size)`, `validate_count(value, maximum=MAX_WORKERS)` (int или строка ASCII-цифр, пробелы по краям допускаются, не bool, 0..200; любая ошибка — только `BadRequestError`, например для `'²'`, `'٣'`, `'-1'`, `'1e3'`), `carry_over(body, current)` (копия body без `metadata.resourceVersion` — замена безусловная; у Service из текущего объекта переносятся `clusterIP`, `clusterIPs`, `ipFamilies`, `ipFamilyPolicy` — `SERVICE_KEEP_FIELDS`), `pod_summary(pod)` (name, node, phase — `Terminating` при `deletionTimestamp`, restarts, role), `list_shared(base, cap=200)` (файлы `base` и `base/workers`) |
 | Kubernetes | `K8sClient` (Protocol: `create`, `replace`, `get`, `delete`, `list`; `replace` — один PUT, без внутреннего GET); `K8sOps` — реализация поверх `kubernetes.client` для kind `Deployment`, `Service`, `Job`, `Pod` (таблица `_KINDS` → методы `<verb>_namespaced_<kind>`); `make_k8s(cfg)` — in-cluster config |
-| Общая папка | `SharedCache(base, lister=list_shared, clock=time.monotonic, interval=3.0, stale_after=10.0)`: `start(stop)` запускает один daemon-поток `shared-cache`, который раз в `SHARED_REFRESH_SEC = 3` с вызывает `refresh()`; `snapshot()` только читает кэш и никогда не обращается к ФС ([раздел 8.1](#81-launcher)) |
+| Общая папка | `SharedCache(base, lister=list_shared, clock=time.monotonic, interval=3.0, stale_after=10.0)`: `start(stop)` запускает один daemon-поток `shared-cache`, который раз в `SHARED_REFRESH_SEC = 3` с вызывает `refresh()`; `snapshot()` только читает кэш и никогда не обращается к ФС ([раздел 8.1](#81-лаунчер)) |
 | События | `EventBuffer` — потокобезопасная `deque(maxlen=50)`, `recent()` возвращает события, новые первыми; не-JSON сохраняется как `{"type":"raw","data":…}`. `run_subscriber(redis_factory, events, stop)` — `SUBSCRIBE rt:events` с экспоненциальной паузой 1→30 с при ошибках |
 | Бизнес-логика | `Launcher` (см. ниже) |
 | HTTP | `create_app(launcher)` — Flask; `_typed_route` — типизация декораторов Flask для mypy |
@@ -380,19 +380,19 @@ Any]`), которые строят манифесты объектов, соз�
   (60 с), `wait_job` (`succeeded ≥ 1`; ошибка при условии `Failed=True` или
   `failed > backoffLimit`; 300 с). Опрос каждые `poll_interval` (2 с), время
   берётся из внедряемых `clock`/`sleep`.
-- `create_workers(indices, cancel)` создаёт worker'ов через `ensure` пачками.
-- `scale(count)` под `_scale_lock`: удаляет лишних worker'ов (Deployment и
+- `create_workers(indices, cancel)` создаёт воркеров через `ensure` пачками.
+- `scale(count)` под `_scale_lock`: удаляет лишних воркеров (Deployment и
   Service) с конца, удаляет «осиротевшие» Service без Deployment с номером
   больше `count`, создаёт недостающих. Возвращает `{"count", "created",
-  "deleted"}`. Если нужно создать хотя бы одного worker'а, а Deployment
+  "deleted"}`. Если нужно создать хотя бы одного воркера, а Deployment
   `redis-bus` отсутствует (после teardown или до первого bootstrap), бросает
   `ConflictError(BUS_MISSING_HINT)` («шина не развёрнута, выполните POST
-  /api/bootstrap», `409`) и ничего не создаёт и не удаляет: worker'ы без шины
+  /api/bootstrap», `409`) и ничего не создаёт и не удаляет: воркеры без шины
    бесполезны. Если создавать никого не нужно (все Deployment'ы
    `rt-worker-001..count` уже есть; например, уменьшение или `count=0`),
    scale без шины разрешён. С пропусками в нумерации (есть 001 и 003,
    `count=2`) нужно создать 002, поэтому ответ `409`.
-- `delete_worker(name)`, `delete_pod(name)` (только pod'ы с `part-of=rt-demo`),
+- `delete_worker(name)`, `delete_pod(name)` (только поды с `part-of=rt-demo`),
   `broadcast(cmd)`.
 - `teardown()`: выставляет флаг отмены текущего bootstrap и ждёт его поток
   (`join` с таймаутом `teardown_join_timeout`, по умолчанию
@@ -415,14 +415,25 @@ Any]`), которые строят манифесты объектов, соз�
 
 Назначение: `render(status) → str`, HTML-дашборд на чистом stdlib.
 
-- Все значения экранируются через `esc()` (`html.escape`). Имя pod'а для
+- Все значения экранируются через `esc()` (`html.escape`). Имя пода для
   кнопки удаления передаётся в `data-pod`, а не в текст JS: так исключается
   инъекция в скрипт.
-- Разделы: шапка (namespace, фаза bootstrap, число запусков, шина), управление
-  (Bootstrap, масштабирование, ping, touch, Teardown), pod'ы, живые worker'ы по
-  heartbeat, последние события шины, общая папка. Если `shared.available`
-  ложно, над списком выводится красная строка «Общая папка недоступна:
-  <причина>. Показан последний известный список.»
+- Разделы: шапка («Пространство имён», «Развёртывание» — фаза bootstrap, число
+  запусков, «Шина»), «Управление» (кнопки «Развернуть», «Масштабировать»,
+  «Разослать ping», «Разослать touch», «Удалить всё»), «Поды», «Живые воркеры
+  по сигналу жизни (heartbeat)», «Последние события шины», «Общая папка».
+  Если `shared.available` ложно, над списком выводится красная строка «Общая
+  папка недоступна: <причина>. Показан последний известный список.»
+- Все подписи на русском. Известные значения статуса переводятся по словарям
+  модуля: `BOOT_PHASES` (фаза bootstrap), `POD_PHASES` (фаза пода), `ROLES`
+  (роль), `EVENT_TYPES` (тип события); шина `ok` показывается как «работает»,
+  `down: …` — как «недоступна: …». Хелпер `_label()` выводит перевод в
+  `<span title="исходное значение">`, так что оригинал виден во всплывающей
+  подсказке; неизвестное значение выводится как есть. Логика (кнопка удаления,
+  класс `ok`/`err` шины) работает с исходными значениями. Перевод касается
+  только HTML: JSON `/api/status` и остальные ответы API **не переводятся**,
+  сырые тексты ошибок (`bootstrap.error`, `k8s_error`, `shared.error`)
+  выводятся как есть.
 - JS (`_SCRIPT`) вызывает API через `fetch()` с заголовками
   `Content-Type: application/json` и `X-RT-Demo: 1` и показывает код и тело
   ответа.
@@ -459,22 +470,22 @@ Deployment `redis-bus`. Клиенты подключаются к `REDIS_HOST:R
 | Ключ | Тип | Кто пишет | Содержимое | Время жизни |
 |------|-----|-----------|------------|-------------|
 | `rt:bus:ready` | string | bus-initializer | `"1"` | до следующей очистки `rt:*` |
-| `rt:workers` | set | worker (`SADD` при регистрации и на каждом heartbeat, `SREM` при остановке) | имена `rt-worker-NNN` | — |
-| `rt:worker:<name>` | hash | worker (`HSET` при регистрации и heartbeat) | `pod`, `node`, `started` (ISO 8601 UTC, время старта процесса) | не удаляется при остановке; очищается bus-initializer'ом |
-| `rt:hb:<name>` | string | worker, каждые 5 с | unix-время (`str(time.time())`) | `EX 15`; удаляется при остановке |
+| `rt:workers` | set | воркер (`SADD` при регистрации и на каждом heartbeat, `SREM` при остановке) | имена `rt-worker-NNN` | — |
+| `rt:worker:<name>` | hash | воркер (`HSET` при регистрации и heartbeat) | `pod`, `node`, `started` (ISO 8601 UTC, время старта процесса) | не удаляется при остановке; очищается bus-initializer'ом |
+| `rt:hb:<name>` | string | воркер, каждые 5 с | unix-время (`str(time.time())`) | `EX 15`; удаляется при остановке |
 
-Читатели: launcher перечисляет `rt:hb:*` (`SCAN`) для `workers_alive` в
+Читатели: лаунчер перечисляет `rt:hb:*` (`SCAN`) для `workers_alive` в
 `/api/status`; `scripts/demo.sh` и чек-лист используют `SCARD rt:workers`.
 `rt:bus:ready` и `rt:worker:<name>` в коде никто не читает: это информационные
 ключи для `redis-cli`.
 
 Bus-initializer при каждом bootstrap удаляет **все** ключи `rt:*`. Работающие
-worker'ы восстанавливают свои ключи на следующем heartbeat и снова публикуют
+воркеры восстанавливают свои ключи на следующем heartbeat и снова публикуют
 `started`, потому что `SADD` вернёт 1.
 
 ### 4.2. Каналы
 
-#### `rt:events` — события (публикуют bus-initializer и worker'ы, слушает launcher)
+#### `rt:events` — события (публикуют bus-initializer и воркеры, слушает лаунчер)
 
 Формат (`common.event_message`): JSON-объект, `ensure_ascii=False`.
 
@@ -489,45 +500,45 @@ worker'ы восстанавливают свои ключи на следующ
 | `type` | Кто | Поля кроме `type`, `ts` | Когда |
 |--------|-----|--------------------------|-------|
 | `bus-ready` | bus-initializer | `pod`, `node` | после очистки шины |
-| `started` | worker | `worker`, `pod`, `node` | первая регистрация или повторная после очистки шины |
-| `stopping` | worker | `worker`, `pod`, `node` | SIGTERM/SIGINT |
-| `pong` | worker | `worker`, `pod`, `node` | ответ на команду `ping` |
-| `touched` | worker | `worker`, `pod`, `node` | файл `.touch` записан |
+| `started` | воркер | `worker`, `pod`, `node` | первая регистрация или повторная после очистки шины |
+| `stopping` | воркер | `worker`, `pod`, `node` | SIGTERM/SIGINT |
+| `pong` | воркер | `worker`, `pod`, `node` | ответ на команду `ping` |
+| `touched` | воркер | `worker`, `pod`, `node` | файл `.touch` записан |
 
-Launcher (`EventBuffer.add`) хранит 50 последних событий. Сообщение, которое
+Лаунчер (`EventBuffer.add`) хранит 50 последних событий. Сообщение, которое
 не является JSON-объектом, сохраняется как `{"type": "raw", "data": "<текст>",
 "ts": …}`. Под `_lock` каждому событию ставится поле `seq` — монотонный номер
-приёма в этом процессе launcher'а (1, 2, …; поле `seq` из сообщения
+приёма в этом процессе лаунчера (1, 2, …; поле `seq` из сообщения
 заменяется). Нумерация не сбрасывается при вытеснении старых событий из
-кольца, но начинается заново при перезапуске launcher'а. У буфера есть
+кольца, но начинается заново при перезапуске лаунчера. У буфера есть
 `epoch` — `uuid4().hex`, созданный один раз на буфер (то есть на процесс
-launcher'а); в `/api/status` он отдаётся как `events_epoch`. Клиент
+лаунчера); в `/api/status` он отдаётся как `events_epoch`. Клиент
 запоминает `events_epoch` и `events_seq` из `/api/status` и затем берёт
-только события с большим `seq`; если `events_epoch` сменился, launcher
+только события с большим `seq`; если `events_epoch` сменился, лаунчер
 перезапущен, и новыми считаются все события буфера (одного сравнения `seq`
-мало: новый launcher мог уже набрать столько же событий). Так делает
+мало: новый лаунчер мог уже набрать столько же событий). Так делает
 `scripts/demo.sh`. В отличие от `ts`, `seq` не зависит от часов
 узлов. Дашборд `seq` не показывает.
 
-Pub/sub в Redis не хранит сообщения: события, опубликованные, пока launcher
+Pub/sub в Redis не хранит сообщения: события, опубликованные, пока лаунчер
 не подписан (например, во время его перезапуска), теряются.
 
-#### `rt:commands` — команды (публикует launcher, слушают worker'ы)
+#### `rt:commands` — команды (публикует лаунчер, слушают воркеры)
 
-Launcher публикует `json.dumps({"cmd": "<cmd>"})`, например `{"cmd": "ping"}`.
-Worker принимает также голую строку `ping` / `touch`, поэтому команду можно
+Лаунчер публикует `json.dumps({"cmd": "<cmd>"})`, например `{"cmd": "ping"}`.
+Воркер принимает также голую строку `ping` / `touch`, поэтому команду можно
 отправить вручную:
 
 ```bash
 kubectl -n rt-system exec deploy/redis-bus -- redis-cli PUBLISH rt:commands ping
 ```
 
-| `cmd` | Действие worker'а |
+| `cmd` | Действие воркера |
 |-------|-------------------|
 | `ping` | `PUBLISH rt:events {"type":"pong",…}` |
 | `touch` | перезаписать `/shared/workers/<name>.touch` строкой лога, затем `PUBLISH rt:events {"type":"touched",…}` |
 
-Неизвестные команды и некорректный JSON worker записывает в лог и
+Неизвестные команды и некорректный JSON воркер записывает в лог и
 игнорирует. `POST /api/bus/broadcast` возвращает `receivers` — число
 подписчиков `rt:commands`, получивших сообщение (результат `PUBLISH`).
 
@@ -535,9 +546,9 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli PUBLISH rt:commands ping
 
 | Путь | Кто пишет | Формат |
 |------|-----------|--------|
-| `events.log` | bus-initializer (`bus initialized`), worker (`started`, `stopping`) | строки `format_line` |
-| `workers/<name>.log` | worker, каждые 5 с (`heartbeat`) | строки `format_line` |
-| `workers/<name>.touch` | worker по команде `touch` (перезапись) | одна строка `format_line` |
+| `events.log` | bus-initializer (`bus initialized`), воркер (`started`, `stopping`) | строки `format_line` |
+| `workers/<name>.log` | воркер, каждые 5 с (`heartbeat`) | строки `format_line` |
+| `workers/<name>.touch` | воркер по команде `touch` (перезапись) | одна строка `format_line` |
 
 Формат строки: `<ISO 8601 UTC> worker=<name> pod=<pod> node=<node> event=<event>`.
 
@@ -548,7 +559,7 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli PUBLISH rt:commands ping
 
 ## 5. Метки, селекторы и манифесты Kubernetes
 
-Каждый объект демо и шаблон его pod'а получают метки:
+Каждый объект демо и шаблон его пода получают метки:
 
 | Метка | Значение |
 |-------|----------|
@@ -561,13 +572,13 @@ PV, PVC, Namespace и NetworkPolicy `redis-bus-ingress` помечены тол�
 
 | Где | Селектор | Назначение |
 |-----|----------|------------|
-| `spec.selector` Deployment и Service | `app=<имя>` | связь объекта со своим pod'ом |
-| `manifests.WORKER_SELECTOR` | `app.kubernetes.io/part-of=rt-demo,rt-demo/role=worker` | список worker'ов (scale, status) |
-| `manifests.TEARDOWN_SELECTOR` (и `teardown.sh`) | `app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher` | всё, кроме launcher'а |
-| `launcher.POD_SELECTOR` | `app.kubernetes.io/part-of=rt-demo` | pod'ы на дашборде |
-| `deploy.sh`, `demo.sh` | `rt-demo/role=worker` | подсчёт worker'ов |
+| `spec.selector` Deployment и Service | `app=<имя>` | связь объекта со своим подом |
+| `manifests.WORKER_SELECTOR` | `app.kubernetes.io/part-of=rt-demo,rt-demo/role=worker` | список воркеров (scale, status) |
+| `manifests.TEARDOWN_SELECTOR` (и `teardown.sh`) | `app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher` | всё, кроме лаунчера |
+| `launcher.POD_SELECTOR` | `app.kubernetes.io/part-of=rt-demo` | поды на дашборде |
+| `deploy.sh`, `demo.sh` | `rt-demo/role=worker` | подсчёт воркеров |
 
-Pod'ы Job получают от Job-контроллера ещё и собственные метки
+Поды Job получают от Job-контроллера ещё и собственные метки
 (`job-name=…`, `controller-uid=…`), но фильтрация в коде на них не опирается.
 
 ---
@@ -575,8 +586,8 @@ Pod'ы Job получают от Job-контроллера ещё и собст
 ## 6. RBAC
 
 `k8s/20-rbac.yaml`: ServiceAccount `rt-launcher`, Role и RoleBinding в
-namespace `rt-system`. Других прав у launcher'а нет: ClusterRole не создаётся,
-PV и Namespace launcher не трогает.
+namespace `rt-system`. Других прав у лаунчера нет: ClusterRole не создаётся,
+PV и Namespace лаунчер не трогает.
 
 Role выдаёт ровно те глаголы, которые вызывает код. Все вызовы идут через
 `K8sOps._call(verb, kind)` → метод `<verb>_namespaced_<kind>` клиента;
@@ -596,13 +607,13 @@ Role выдаёт ровно те глаголы, которые вызывае�
 Если добавляется работа с новым kind (ConfigMap и т. п.) или новый вызов API
 (например, `patch` или `watch`), добавьте правило или глагол в Role и строку в
 `launcher._KINDS`. Без этого вызов на кластере вернёт `403 Forbidden`
-(в API launcher'а — `502`); unit-тесты с `FakeK8s` этого не заметят.
+(в API лаунчера — `502`); unit-тесты с `FakeK8s` этого не заметят.
 
 ---
 
-## 7. HTTP API launcher'а
+## 7. HTTP API лаунчера
 
-Flask на `0.0.0.0:8080` в pod'е (встроенный сервер werkzeug,
+Flask на `0.0.0.0:8080` в поде (встроенный сервер werkzeug,
 `app.run(threaded=True)`: для демо достаточно, для production не
 предназначен), снаружи — `http://<узел>:10080`. Тела запросов
 читаются через `request.get_json(silent=True)`: заголовок
@@ -618,7 +629,7 @@ Flask на `0.0.0.0:8080` в pod'е (встроенный сервер werkzeug,
 маршруту или с неразрешённым методом хук пропускает, и они получают `404`/
 `405`, а не `403`. Это защита **только от CSRF**: браузер не добавит
 собственный заголовок к кросс-сайтовой форме, а `fetch` с ним с чужого сайта
-требует CORS-preflight, который launcher не разрешает. Это **не
+требует CORS-preflight, который лаунчер не разрешает. Это **не
 аутентификация**: любой клиент в сети добавит заголовок сам
 ([deployment.md, раздел 10](deployment.md#10-безопасность)). Дашборд и скрипты
 отправляют заголовок сами.
@@ -639,9 +650,9 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `GET /` | — | `200` HTML-дашборд | — |
 | `GET /api/status` | — | `200` статус (см. ниже) | ошибки k8s/Redis передаются в полях `k8s_error`/`bus`, а не кодом ответа |
 | `POST /api/bootstrap` | — | `202 {"started": true}` | `409` — bootstrap уже выполняется |
-| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `409` — нужно создать worker'ов, а Deployment `redis-bus` нет («шина не развёрнута, выполните POST /api/bootstrap», ничего не изменено; уменьшение, в том числе до `count=0`, без шины разрешено), `502` — ошибка Kubernetes API |
+| `POST /api/workers` | `{"count": N}`, N — int или строка ASCII-цифр, 0..200 (`config.MAX_WORKERS`) | `200 {"count": N, "created": ["rt-worker-011", …], "deleted": ["rt-worker-030", …]}` | `400` — некорректный count, `409` — нужно создать воркеров, а Deployment `redis-bus` нет («шина не развёрнута, выполните POST /api/bootstrap», ничего не изменено; уменьшение, в том числе до `count=0`, без шины разрешено), `502` — ошибка Kubernetes API |
 | `DELETE /api/workers/<name>` | — | `200 {"deployment": bool, "service": bool, "name": "<name>"}` | `400` — имя не `rt-worker-NNN`, `404` — нет ни Deployment, ни Service |
-| `POST /api/pods/<pod>/delete` | — | `200 {"deleted": "<pod>"}` | `400` — недопустимое имя или pod не из rt-demo, `404` — pod не найден |
+| `POST /api/pods/<pod>/delete` | — | `200 {"deleted": "<pod>"}` | `400` — недопустимое имя или под не из rt-demo, `404` — под не найден |
 | `POST /api/bus/broadcast` | `{"cmd": "ping"}` или `{"cmd": "touch"}` | `200 {"cmd": "ping", "receivers": N}` | `400` — неизвестная cmd, `503` — шина недоступна (`"шина недоступна: <ошибка>. Если шина не развёрнута, выполните POST /api/bootstrap"`) |
 | `POST /api/teardown` | — | `200 {"deleted": {"Deployment": […], "Service": […], "Job": […]}}` после остановки идущего bootstrap; фаза bootstrap становится `torn-down` | `409` — bootstrap не остановился за 60 с («bootstrap ещё выполняется…», ничего не удалено; повторите), `502` |
 
@@ -657,7 +668,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `CancelledError` | 409 |
 | `K8sApiError` | 502, текст `Kubernetes API: <status> <reason>` |
 | ошибки маршрутизации werkzeug (`HTTPException`) | их код: `404` (нет маршрута), `405` (метод не разрешён, заголовок `Allow` сохраняется); тело `{"error": "<код> <имя>: <описание>"}` |
-| любые другие исключения | `500 {"error": "внутренняя ошибка сервера, подробности в логе"}` (`INTERNAL_ERROR_MESSAGE`; текст исключения клиенту не отдаётся), исключение с трассировкой пишется в лог launcher'а |
+| любые другие исключения | `500 {"error": "внутренняя ошибка сервера, подробности в логе"}` (`INTERNAL_ERROR_MESSAGE`; текст исключения клиенту не отдаётся), исключение с трассировкой пишется в лог лаунчера |
 
 Обработчики регистрируются для каждого класса из `ERROR_STATUS`, для
 `HTTPException` и для `Exception`, поэтому **все** ошибки API — JSON (раньше
@@ -700,19 +711,19 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 `bootstrap.phase` принимает значения `idle` (bootstrap ни разу не
 запускался), `starting`, `redis`, `bus-init`, `workers`, `done`, `error`,
 `cancelled`, `torn-down` (объекты удалены `POST /api/teardown`, шины нет;
-`POST /api/workers`, который создал бы worker'ов, отвечает `409` до
+`POST /api/workers`, который создал бы воркеров, отвечает `409` до
 `POST /api/bootstrap`; уменьшение разрешено). `bus` — `"ok"`
 или `"down: <ошибка>"`. `events` упорядочены от новых к старым, у каждого
 есть `seq` ([раздел 4](#4-протокол-redis-шины)). `events_seq` — `seq`
 последнего принятого события (`0`, если событий не было); берётся из того же
 снимка буфера, что и `events`. `events_epoch` — идентификатор буфера событий
-(`uuid4` hex); меняется только при перезапуске launcher'а.
+(`uuid4` hex); меняется только при перезапуске лаунчера.
 
 ---
 
 ## 8. Потоки и синхронизация
 
-### 8.1. Launcher
+### 8.1. Лаунчер
 
 | Поток | Создаётся | Работа |
 |-------|-----------|--------|
@@ -727,7 +738,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | Lock | Защищает | Кто берёт |
 |------|----------|-----------|
 | `_boot_lock` | `_boot` (фаза, running, error, времена, runs), `_boot_cancel`, `_boot_thread` | `start_bootstrap`, `_set_phase`, `_finish`, `bootstrap_status`, `teardown` (только чтобы прочитать `_boot_cancel`) |
-| `_scale_lock` | изменение набора worker'ов | `scale`, `delete_worker`, `teardown`, фаза `workers` в `bootstrap` |
+| `_scale_lock` | изменение набора воркеров | `scale`, `delete_worker`, `teardown`, фаза `workers` в `bootstrap` |
 | `_redis_lock` | ленивое создание общего клиента Redis | `redis()` |
 | `EventBuffer._lock` | `deque` событий и счётчик `seq` | `add`, `recent` |
 | `SharedCache._lock` | кэш списка `/shared` (список, время успеха, ошибка, поток) | `refresh` (только запись результата, не на время `listdir`), `snapshot`, `start` |
@@ -756,7 +767,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
   используется из всех потоков запросов. Подписчик `events` создаёт собственный
   клиент через `redis_factory()`.
 
-### 8.2. Worker
+### 8.2. Воркер
 
 | Поток | Работа |
 |-------|--------|
@@ -766,7 +777,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | `signal-<N>` (daemon) | `stop.set()` из обработчика сигнала |
 
 Общее состояние — флаг `stop` (`threading.Event`) и клиент Redis. Явных
-блокировок в worker'е нет: `Worker.registered` пишет только главный поток.
+блокировок в воркере нет: `Worker.registered` пишет только главный поток.
 
 ### 8.3. bus_init
 
@@ -810,7 +821,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
     `clusterIP` — `422`. `conflict_replace = n` — следующие `n` вызовов
     `replace` отвечают `409` (гонка с контроллером).
     `names(kind)` возвращает имена объектов.
-- Время в тестах launcher'а и bus_init подменяется `FakeClock` (внедряемые
+- Время в тестах лаунчера и bus_init подменяется `FakeClock` (внедряемые
   `sleep`/`clock`), поэтому ожидания по 180–300 с проходят мгновенно.
 - Логгер `rt_demo` заглушается в `setUpModule` (NullHandler), `assertLogs`
   при этом работает.
@@ -818,7 +829,7 @@ curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
 | Файл | Что проверяет |
 |------|---------------|
 | `test_config.py` | значения по умолчанию, разбор env, ошибки, ограничения между полями (`MAX_WORKERS`, `PORT_WORKERS`, диапазон NodePort, `REDIS_PORT`) |
-| `test_manifests.py` | метки, Redis, Job, Deployment и Service worker'ов |
+| `test_manifests.py` | метки, Redis, Job, Deployment и Service воркеров |
 | `test_common.py` | `append_line`: потоки и процессы пишут в один файл (строки целы, NUL нет), потоки одного процесса не пишут одновременно, занятый замок одного файла не мешает записи в другой, блокировка снимается при ошибке записи, `ENOLCK` → запись без блокировки с одним предупреждением |
 | `test_bus_init.py` | `wait_for_bus`, `reset_bus`, `prepare_shared`, `main` |
 | `test_worker.py` | `parse_command`, регистрация/heartbeat/перерегистрация, команды, TCP-сервер (реальный сокет на localhost; медленный клиент отключается по дедлайну, предел одновременных подключений), shutdown, `run`, сигналы, `worker_from_env` |
@@ -866,20 +877,20 @@ tests/scripts/test_demo_stub.sh                  # все сценарии; exit
 STUB_VERBOSE=1 tests/scripts/test_demo_stub.sh   # плюс полный вывод каждого прогона
 ```
 
-Он кладёт в начало `PATH` фейковые `curl` (отвечает как launcher по
+Он кладёт в начало `PATH` фейковые `curl` (отвечает как лаунчер по
 JSON-состоянию), `kubectl` и `nc`. Сценарии: всё готово (все `✓`, exit 0,
-лог launcher'а сохранён); шина down / фаза `torn-down` (preflight с bootstrap
+лог лаунчера сохранён); шина down / фаза `torn-down` (preflight с bootstrap
 при `DEMO_AUTO=1`, отказ «N», таймаут готовности — exit 1); broadcast → `503`;
-в буфере только старые события; перезапуск launcher'а (`events_epoch`
-сменился — и когда `events_seq` уменьшился, и когда новый launcher уже набрал
+в буфере только старые события; перезапуск лаунчера (`events_epoch`
+сменился — и когда `events_seq` уменьшился, и когда новый лаунчер уже набрал
 `seq` не меньше запомненного: события засчитываются); сбой `/api/status` при
 снятии базового `seq` (события не засчитываются и не ожидаются); сразу после
 `deploy.sh` живых меньше `total_workers` (preflight ждёт heartbeat без
-bootstrap); pod'ы медленные — живые не появились за `READY_TIMEOUT` (bootstrap
+bootstrap); поды медленные — живые не появились за `READY_TIMEOUT` (bootstrap
 не запускается, exit 1 с подсказкой `kubectl get pods` / `describe`); после
 масштабирования живых 19 из 20 (`✗` перед broadcast); `started` только от
-удалённого pod'а (`✗`); лишний ответивший worker (`✓` с примечанием);
-не ответившие живые worker'ы (`✗` с их именами); шина пропала после
+удалённого пода (`✗`); лишний ответивший воркер (`✓` с примечанием);
+не ответившие живые воркеры (`✗` с их именами); шина пропала после
 preflight (уменьшение проходит, увеличение — `409`, `✗`); сбой `kubectl
 logs` в `teardown.sh` (только предупреждение). Ожидаемый результат —
 `Итого: пройдено N, не пройдено 0`. `unittest discover` этот тест не
@@ -950,11 +961,14 @@ logs` в `teardown.sh` (только предупреждение). Ожидае
 2. `launcher.py`: добавьте имя в `BROADCAST_COMMANDS`, иначе
    `POST /api/bus/broadcast` ответит `400`.
 3. `dashboard.py`: при необходимости добавьте кнопку
-   `<button onclick="broadcast('report')">…</button>` в `render`.
+   `<button onclick="broadcast('report')">…</button>` в `render`. Новый тип
+   события добавьте в словарь `EVENT_TYPES` (так же новые фазы и роли — в
+   `BOOT_PHASES`, `POD_PHASES`, `ROLES`), иначе дашборд покажет его
+   по-английски.
 4. Тесты: `test_worker.ParseCommandTest` и `CommandTest` (проверьте
    `FakeRedis.published`), `test_launcher.SingleOpsTest.test_broadcast`.
 5. Опишите команду и новый тип события в [разделе 4](#4-протокол-redis-шины).
-6. Пересоберите и загрузите образ, перезапустите worker'ов
+6. Пересоберите и загрузите образ, перезапустите воркеров
    ([deployment.md, 6.2](deployment.md#62-порядок-обновления)).
 
 ### 11.2. Новый endpoint HTTP API
@@ -963,7 +977,7 @@ logs` в `teardown.sh` (только предупреждение). Ожидае
    тестировать с `FakeK8s`/`FakeRedis`. Ошибки бросайте через
    `BadRequestError`, `NotFoundError` или `ConflictError`: коды ответа
    назначатся автоматически по `ERROR_STATUS`. Если метод меняет набор
-   worker'ов, берите `_scale_lock`.
+   воркеров, берите `_scale_lock`.
 2. В `create_app` добавьте маршрут:
 
    ```python
@@ -981,10 +995,10 @@ logs` в `teardown.sh` (только предупреждение). Ожидае
    ([раздел 6](#6-rbac)).
 5. Тесты в `test_launcher.py` пишите для метода `Launcher` и для
    `http_status`, если появилось новое исключение.
-6. Обновите таблицу API в [разделе 7](#7-http-api-launcherа) и краткую
+6. Обновите таблицу API в [разделе 7](#7-http-api-лаунчера) и краткую
    таблицу в `README.md`.
 
-### 11.3. Новая роль (новый тип pod'а)
+### 11.3. Новая роль (новый тип пода)
 
 Пример: роль `collector`, которая читает `rt:events` и пишет сводку в `/shared`.
 
@@ -1017,7 +1031,7 @@ logs` в `teardown.sh` (только предупреждение). Ожидае
 
 1. Поле в `Config` с значением по умолчанию и разбор в `from_env` через
    `_get_str`/`_get_int`/`_get_float`.
-2. Если параметр нужен Job или worker'ам, передайте его через env в
+2. Если параметр нужен Job или воркерам, передайте его через env в
    `manifests.py` (например, в `_bus_env`).
 3. Ограничения между полями — в `Config.__post_init__` (`ValueError` с именем
    переменной).
@@ -1043,39 +1057,39 @@ logs` в `teardown.sh` (только предупреждение). Ожидае
   которые сервер заполняет по умолчанию (например, `sessionAffinity`), он
   заполнит снова.
 - **Нет авторизации и TLS в API.** Любой, кто видит NodePort 10080 (или
-  `port-forward --address 0.0.0.0`), может удалять pod'ы и выполнять teardown.
+  `port-forward --address 0.0.0.0`), может удалять поды и выполнять teardown.
   Заголовок `X-RT-Demo: 1` защищает только от CSRF, не от прямых запросов.
   Используйте только в изолированной демо-сети.
 - **Flask dev server** (`app.run(threaded=True)`, встроенный сервер werkzeug).
-  Он не предназначен для production, но для одного launcher'а в демо его
-  достаточно. В логе pod'а при старте появляется предупреждение werkzeug о
+  Он не предназначен для production, но для одного лаунчера в демо его
+  достаточно. В логе пода при старте появляется предупреждение werkzeug о
   development server.
 - **NetworkPolicy не применяется.** `k8s/40-networkpolicy.yaml` ограничивает
-  доступ к Redis только pod'ами демо, но CNI кластера — flannel, которая
+  доступ к Redis только подами демо, но CNI кластера — flannel, которая
   NetworkPolicy игнорирует ([deployment.md, 2.2](deployment.md#22-networkpolicy-для-redis-шины)).
-- **Один launcher.** Deployment с `replicas: 1` и `strategy: Recreate`. Состояние
+- **Один лаунчер.** Deployment с `replicas: 1` и `strategy: Recreate`. Состояние
   bootstrap и буфер событий хранятся в памяти и теряются при перезапуске.
   Bootstrap идемпотентен, поэтому повторный запуск безопасен.
-- **Bootstrap не удаляет лишних worker'ов** и не перезапускает существующие
-  pod'ы при неизменном манифесте ([deployment.md, 6.1](deployment.md#61-как-ведёт-себя-launcher-при-повторном-bootstrap)).
+- **Bootstrap не удаляет лишних воркеров** и не перезапускает существующие
+  поды при неизменном манифесте ([deployment.md, 6.1](deployment.md#61-как-ведёт-себя-лаунчер-при-повторном-bootstrap)).
 - **Шина без гарантий доставки.** Redis pub/sub без хранения; Redis без
-  сохранения на диск, и при его перезапуске данные шины пропадают (worker'ы
+  сохранения на диск, и при его перезапуске данные шины пропадают (воркеры
   восстанавливают регистрацию сами).
-- **Bootstrap очищает шину при каждом перезапуске launcher'а.** Так задумано
+- **Bootstrap очищает шину при каждом перезапуске лаунчера.** Так задумано
   (поведение из плана): каждый bootstrap, в том числе автоматический при
-  старте нового pod'а launcher'а, пересоздаёт Job `bus-initializer`, а тот
+  старте нового пода лаунчера, пересоздаёт Job `bus-initializer`, а тот
   удаляет все ключи `rt:*`. Последствия: до следующего heartbeat (≤ 5 с)
-  `workers_alive` и `SCARD rt:workers` показывают меньше worker'ов; затем
-  каждый работающий worker заново регистрируется (`SADD` вернул 1) и
-  публикует лишнее событие `started`, хотя его pod не перезапускался.
+  `workers_alive` и `SCARD rt:workers` показывают меньше воркеров; затем
+  каждый работающий воркер заново регистрируется (`SADD` вернул 1) и
+  публикует лишнее событие `started`, хотя его под не перезапускался.
 - **Общая папка растёт без ограничений**: логи только дописываются.
   `list_shared` показывает не больше 200 записей на каталог.
 - **Лимит масштабирования** — `config.MAX_WORKERS = 200` (константа в коде,
   ограничивает и `TOTAL_WORKERS`, и `count` в API). Реальный предел задают
   память узлов.
-- **NodePort равен номеру порта worker'а** (`BASE_PORT + i`), поэтому
+- **NodePort равен номеру порта воркера** (`BASE_PORT + i`), поэтому
   `BASE_PORT + 1 … BASE_PORT + PORT_WORKERS` должны попадать в диапазон
-  NodePort кластера. Launcher проверяет это при старте по `NODE_PORT_MIN`/
+  NodePort кластера. Лаунчер проверяет это при старте по `NODE_PORT_MIN`/
   `NODE_PORT_MAX` (по умолчанию 10000/20000); сам диапазон кластера он не
   читает, поэтому переменные нужно согласовать с `--service-node-port-range`.
 - **`imagePullPolicy: Never`**: образ нужно вручную загрузить на каждый узел,

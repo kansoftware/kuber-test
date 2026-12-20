@@ -1,19 +1,27 @@
-"""HTML-дашборд launcher'а: чистая функция status -> html (stdlib).
+"""HTML-дашборд лаунчера: чистая функция status -> html (stdlib).
 
 Содержимое модуля:
 
-* :func:`render` — HTML-страница по словарю статуса launcher'а
+* :func:`render` — HTML-страница по словарю статуса лаунчера
   (результат ``Launcher.status()``);
-* ``_pods``, ``_events``, ``_shared`` — таблицы pod'ов, событий шины и
+* ``_pods``, ``_events``, ``_shared`` — таблицы подов, событий шины и
   файлов общей папки;
 * :func:`esc`, ``_ts``, ``_table`` — экранирование, время, таблица;
+* ``BOOT_PHASES``, ``POD_PHASES``, ``ROLES``, ``EVENT_TYPES`` и
+  :func:`_label`, ``_bus`` — перевод известных значений статуса на русский;
 * ``_SCRIPT``, ``_STYLE`` — встроенные JavaScript и CSS страницы.
 
 Все динамические значения экранируются через html.escape. Действия
-выполняются через fetch() к API launcher'а с заголовком ``X-RT-Demo: 1``
+выполняются через fetch() к API лаунчера с заголовком ``X-RT-Demo: 1``
 (без него изменяющие запросы отвергаются, защита от CSRF). Страница
 перезагружается JS-таймером каждые 3 с, кроме моментов, когда фокус в поле
 ввода или идёт запрос; без JS — <noscript> meta refresh.
+
+Известные значения статуса (фазы, роли, типы событий, состояние шины)
+показываются по-русски, исходное значение — во всплывающей подсказке
+``title``; неизвестные выводятся как есть. Перевод касается только HTML:
+JSON ``/api/status`` и остальные ответы API не меняются, логика страницы
+работает с исходными значениями.
 """
 
 import datetime
@@ -24,10 +32,79 @@ from typing import Any
 
 REFRESH_SEC = 3
 
+# Фазы bootstrap (launcher.py: _set_phase, _finish, teardown).
+BOOT_PHASES = {
+    "idle": "ожидание",
+    "redis": "запуск шины (Redis)",
+    "bus-init": "инициализация шины",
+    "workers": "запуск воркеров",
+    "done": "готово",
+    "error": "ошибка",
+    "cancelled": "отменено",
+    "torn-down": "удалено",
+}
+
+# Фазы пода (Kubernetes и launcher._pod_info).
+POD_PHASES = {
+    "Pending": "Ожидает",
+    "Running": "Работает",
+    "Succeeded": "Завершён",
+    "Failed": "Сбой",
+    "Unknown": "Неизвестно",
+    "Terminating": "Удаляется",
+}
+
+# Роли подов (manifests.ROLE_*).
+ROLES = {
+    "bus": "шина",
+    "bus-init": "инициализация шины",
+    "worker": "воркер",
+    "launcher": "лаунчер",
+}
+
+# Префикс недоступной шины в поле bus (launcher.py: Launcher.status()).
+BUS_DOWN_PREFIX = "down:"
+
+# Типы событий шины (worker.py, bus_init.py, launcher.py).
+EVENT_TYPES = {
+    "started": "запущен",
+    "stopping": "останавливается",
+    "pong": "ответ (pong)",
+    "touched": "файл записан (touch)",
+    "bus-ready": "шина готова",
+    "raw": "необработанное",
+}
+
 
 def esc(value: object) -> str:
     """Экранирует значение для HTML (None -> пустая строка)."""
     return html.escape("" if value is None else str(value), quote=True)
+
+
+def _label(mapping: dict[str, str], value: Any) -> str:
+    """Возвращает экранированный HTML известного значения по-русски.
+
+    При совпадении — ``<span title="исходное">перевод</span>``, иначе
+    значение как есть (экранированное); None — пустая строка.
+    """
+    if value is None:
+        return ""
+    ru = mapping.get(value) if isinstance(value, str) else None
+    if ru is None:
+        return esc(value)
+    return f'<span title="{esc(value)}">{esc(ru)}</span>'
+
+
+def _bus(bus: str) -> str:
+    """Состояние шины: класс ok/err по исходному значению, текст по-русски."""
+    if bus == "ok":
+        return '<span class="ok" title="ok">работает</span>'
+    # Формат f"down: {exc}" задаёт Launcher.status() (launcher.py); если он
+    # изменится, перевод отключится и покажется исходный текст.
+    if bus.startswith(BUS_DOWN_PREFIX):
+        text = "недоступна:" + bus[len(BUS_DOWN_PREFIX) :]
+        return f'<span class="err" title="{esc(bus)}">{esc(text)}</span>'
+    return f'<span class="err">{esc(bus)}</span>'
 
 
 def _ts(value: Any) -> str:
@@ -63,7 +140,7 @@ def _table(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
 
 
 def _pods(status: dict[str, Any]) -> str:
-    """Таблица pod'ов с кнопкой удаления (кроме pod'а launcher'а)."""
+    """Таблица подов с кнопкой удаления (кроме пода лаунчера)."""
     rows: list[list[str]] = []
     for p in status.get("pods") or []:
         name = esc(p.get("name"))
@@ -79,13 +156,13 @@ def _pods(status: dict[str, Any]) -> str:
             [
                 name,
                 esc(p.get("node")),
-                esc(p.get("phase")),
+                _label(POD_PHASES, p.get("phase")),
                 esc(p.get("restarts")),
-                esc(p.get("role")),
+                _label(ROLES, p.get("role")),
                 btn,
             ]
         )
-    return _table(["Pod", "Узел", "Фаза", "Рестарты", "Роль", ""], rows)
+    return _table(["Под", "Узел", "Фаза", "Рестарты", "Роль", ""], rows)
 
 
 def _events(status: dict[str, Any]) -> str:
@@ -103,14 +180,14 @@ def _events(status: dict[str, Any]) -> str:
         rows.append(
             [
                 _ts(ev.get("ts")),
-                esc(ev.get("type")),
+                _label(EVENT_TYPES, ev.get("type")),
                 esc(ev.get("worker")),
                 esc(ev.get("pod")),
                 esc(ev.get("node")),
                 esc(json.dumps(extra, ensure_ascii=False)) if extra else "",
             ]
         )
-    return _table(["Время", "Тип", "Worker", "Pod", "Узел", "Прочее"], rows)
+    return _table(["Время", "Тип", "Воркер", "Под", "Узел", "Прочее"], rows)
 
 
 def _shared(status: dict[str, Any]) -> str:
@@ -174,7 +251,7 @@ async function call(method, url, body) {
   }
 }
 function delPod(name) {
-  if (confirm('Удалить pod ' + name + '?'))
+  if (confirm('Удалить под ' + name + '?'))
     call('POST', '/api/pods/' + encodeURIComponent(name) + '/delete');
 }
 function scale() {
@@ -184,7 +261,7 @@ function scale() {
 function broadcast(cmd) { call('POST', '/api/bus/broadcast', {cmd: cmd}); }
 function bootstrap() { call('POST', '/api/bootstrap'); }
 function teardown() {
-  if (confirm('Удалить все объекты rt-demo, кроме launcher?'))
+  if (confirm('Удалить все объекты rt-demo, кроме лаунчера?'))
     call('POST', '/api/teardown');
 }
 """
@@ -199,10 +276,9 @@ section{margin-bottom:1.5em}button{margin-right:4px}
 
 
 def render(status: dict[str, Any]) -> str:
-    """Возвращает HTML-страницу дашборда по словарю статуса launcher'а."""
+    """Возвращает HTML-страницу дашборда по словарю статуса лаунчера."""
     boot = status.get("bootstrap") or {}
-    bus = status.get("bus") or ""
-    bus_cls = "ok" if bus == "ok" else "err"
+    bus = str(status.get("bus") or "")
     alive = status.get("workers_alive") or []
     deps = status.get("worker_deployments") or []
     k8s_err = status.get("k8s_error")
@@ -219,36 +295,36 @@ def render(status: dict[str, Any]) -> str:
 <head>
 <meta charset="utf-8">
 <noscript><meta http-equiv="refresh" content="{REFRESH_SEC}"></noscript>
-<title>rt-demo launcher</title>
+<title>rt-demo: панель лаунчера</title>
 <style>{_STYLE}</style>
 <script>{_SCRIPT.replace("REFRESH_MS", str(REFRESH_SEC * 1000))}</script>
 </head>
 <body>
-<h1>rt-demo launcher</h1>
-<p>Namespace: <code>{esc(status.get("namespace"))}</code>.
-Bootstrap: <b>{esc(boot.get("phase"))}</b>
+<h1>rt-demo: панель лаунчера</h1>
+<p>Пространство имён: <code>{esc(status.get("namespace"))}</code>.
+Развёртывание: <b>{_label(BOOT_PHASES, boot.get("phase"))}</b>
 (запусков: {esc(boot.get("runs"))}, начат: {esc(boot.get("started_at"))},
 завершён: {esc(boot.get("finished_at"))}).
-Шина: <span class="{bus_cls}">{esc(bus)}</span>.</p>
+Шина: {_bus(bus)}.</p>
 {boot_err}{k8s_err_html}
 <section>
 <h2>Управление</h2>
-<button onclick="bootstrap()">Bootstrap</button>
-<label>Worker'ов:
+<button onclick="bootstrap()">Развернуть</button>
+<label>Воркеров:
 <input id="count" type="number" min="0" value="{esc(len(deps))}"></label>
 <button onclick="scale()">Масштабировать</button>
 <button onclick="broadcast('ping')">Разослать ping</button>
 <button onclick="broadcast('touch')">Разослать touch</button>
-<button onclick="teardown()">Teardown</button>
+<button onclick="teardown()">Удалить всё</button>
 <pre id="result"></pre>
 </section>
 <section>
-<h2>Pod'ы ({esc(len(status.get("pods") or []))})</h2>
+<h2>Поды ({esc(len(status.get("pods") or []))})</h2>
 {_pods(status)}
 </section>
 <section>
-<h2>Живые worker'ы по heartbeat:
-{esc(len(alive))} из {esc(len(deps))} Deployment'ов</h2>
+<h2>Живые воркеры по сигналу жизни (heartbeat):
+{esc(len(alive))} из {esc(len(deps))} Deployment</h2>
 <p>{esc(", ".join(alive)) or "нет"}</p>
 </section>
 <section>

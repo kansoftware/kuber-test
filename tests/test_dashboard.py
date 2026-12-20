@@ -1,7 +1,7 @@
-"""Модульные тесты rt_demo.dashboard.render (HTML-панель launcher'а).
+"""Модульные тесты rt_demo.dashboard.render (HTML-панель лаунчера).
 
 Проверяются наличие ключевых элементов страницы (автообновление, поды,
-worker'ы, события, кнопки API), экранирование всех значений status
+воркеры, события, кнопки API), экранирование всех значений status
 (защита от XSS) и отображение пустого status.
 """
 
@@ -15,7 +15,7 @@ EVIL = '<script>alert("x")</script>'
 
 
 def sample(**over: Any) -> dict[str, Any]:
-    """Возвращает образцовый status launcher'а; over заменяет поля."""
+    """Возвращает образцовый status лаунчера; over заменяет поля."""
     st = {
         "namespace": "rt-system",
         "bootstrap": {
@@ -78,7 +78,7 @@ class DashboardTest(unittest.TestCase):
     """HTML-страница панели: dashboard.render()."""
 
     def test_basic_content(self) -> None:
-        """Страница содержит автообновление, поды, worker'ов и события."""
+        """Страница содержит автообновление, поды, воркеров и события."""
         html = dashboard.render(sample())
         self.assertIn(
             '<noscript><meta http-equiv="refresh" content="3"></noscript>',
@@ -101,7 +101,7 @@ class DashboardTest(unittest.TestCase):
         self.assertIn("/api/bootstrap", html)
         self.assertIn("/api/workers", html)
         self.assertIn("1 из 2", html)
-        # у launcher'а нет кнопки удаления
+        # у лаунчера нет кнопки удаления
         self.assertNotIn('data-pod="rt-launcher-x"', html)
         self.assertIn('data-pod="rt-worker-001-abc"', html)
 
@@ -172,6 +172,55 @@ class DashboardTest(unittest.TestCase):
         """Пустой status отображается как «нет данных»."""
         html = dashboard.render({})
         self.assertIn("нет данных", html)
+
+    def test_translated_values(self) -> None:
+        """Известные значения status показаны по-русски, оригинал в title."""
+        html = dashboard.render(sample())
+        self.assertIn('<span title="Running">Работает</span>', html)
+        self.assertIn('<span title="done">готово</span>', html)
+        self.assertIn('<span title="worker">воркер</span>', html)
+        self.assertIn('<span title="pong">ответ (pong)</span>', html)
+        self.assertIn('<span class="ok" title="ok">работает</span>', html)
+
+    def test_unknown_value_as_is(self) -> None:
+        """Неизвестное значение выводится как есть, без title."""
+        pods = [
+            {
+                "name": "p1",
+                "node": "n",
+                "phase": "Weird",
+                "restarts": 0,
+                "role": "worker",
+            }
+        ]
+        html = dashboard.render(sample(pods=pods))
+        self.assertIn("<td>Weird</td>", html)
+        self.assertNotIn('title="Weird"', html)
+
+    def test_bus_down(self) -> None:
+        """Шина «down: …» показана как «недоступна: …» с классом err."""
+        html = dashboard.render(sample(bus="down: boom"))
+        self.assertIn(
+            '<span class="err" title="down: boom">недоступна: boom</span>',
+            html,
+        )
+        evil = dashboard.render(sample(bus="down: " + EVIL))
+        self.assertNotIn(EVIL, evil)
+        self.assertIn('title="down: &lt;script&gt;', evil)
+
+    def test_label_escapes_title_and_text(self) -> None:
+        """_label экранирует и текст, и атрибут title."""
+        out = dashboard._label({EVIL: EVIL}, EVIL)
+        self.assertNotIn(EVIL, out)
+        self.assertIn('title="&lt;script&gt;alert(&quot;x&quot;)', out)
+        self.assertEqual(dashboard._label({}, EVIL), dashboard.esc(EVIL))
+        self.assertEqual(dashboard._label({}, None), "")
+
+    def test_launcher_pod_has_no_delete_button(self) -> None:
+        """У пода с ролью launcher нет кнопки удаления."""
+        html = dashboard.render(sample())
+        self.assertIn('<span title="launcher">лаунчер</span>', html)
+        self.assertNotIn('data-pod="rt-launcher-x"', html)
 
 
 if __name__ == "__main__":
