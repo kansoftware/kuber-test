@@ -20,13 +20,17 @@
 #   2. kubectl delete launcher, RBAC, NetworkPolicy, PVC rt-shared, namespace rt-system.
 #   3. ожидание исчезновения pod'ов и namespace.
 #
-# Переменные: LAUNCHER_HOST (по умолчанию 192.168.122.60), WAIT_TIMEOUT (с, по умолчанию 180),
+# Адрес launcher'а берётся из cluster.env (путь: ${RT_CONFIG:-<repo>/cluster.env}, см.
+# scripts/lib/config.sh); переменная окружения имеет приоритет над файлом.
+# Встроенного значения по умолчанию нет: если адрес не задан, скрипт завершается
+# с ошибкой до обращения к кластеру. --help работает без cluster.env.
+#
+# Переменные: LAUNCHER_HOST (по умолчанию CONTROL_IP из cluster.env), WAIT_TIMEOUT (с, по умолчанию 180),
 #   TEARDOWN_RETRIES (попыток POST /api/teardown при 409, по умолчанию 3),
 #   LOG_DIR (каталог для логов launcher'а, по умолчанию /tmp).
 set -euo pipefail
 
 NS=rt-system
-LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-180}"
 TEARDOWN_RETRIES="${TEARDOWN_RETRIES:-3}"
 SELECTOR='app.kubernetes.io/part-of=rt-demo,rt-demo/role!=launcher'
@@ -38,10 +42,18 @@ DELETE_PV=0
 for arg in "$@"; do
     case "$arg" in
         --all) DELETE_PV=1 ;;
-        -h|--help) sed -n '2,26p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
         *) echo "ОШИБКА: неизвестный аргумент: $arg (допустимо: --all)" >&2; exit 2 ;;
     esac
 done
+
+# Адрес launcher'а из cluster.env (env имеет приоритет) — после разбора аргументов
+# (--help работает без конфига) и до любого обращения к кластеру.
+# shellcheck source=lib/config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
+rt_load_config
+rt_require LAUNCHER_HOST
+rt_validate
 
 say() { printf '\n==> %s\n' "$*"; }
 

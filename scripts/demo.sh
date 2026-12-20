@@ -32,9 +32,14 @@
 # события буфера). При ✗ сценарий не обрывается; в конце — «Проверок: N,
 # ошибок: M», exit code 1, если были ✗. Время событий выводится в UTC.
 #
+# Адреса берутся из cluster.env (путь: ${RT_CONFIG:-<repo>/cluster.env}, см.
+# scripts/lib/config.sh); переменная окружения имеет приоритет над файлом.
+# Встроенных значений по умолчанию для адресов нет: если значение не задано,
+# скрипт завершается с ошибкой до обращения к кластеру.
+#
 # Переменные:
-#   LAUNCHER_HOST — узел с NodePort launcher'а 10080 (по умолчанию 192.168.122.60)
-#   NODE_IP       — узел для nc на NodePort 10001..10003 (по умолчанию 192.168.122.95)
+#   LAUNCHER_HOST — узел с NodePort launcher'а 10080 (по умолчанию CONTROL_IP из cluster.env)
+#   NODE_IP       — узел для nc на NodePort 10001..10003 (по умолчанию WORKER1_IP из cluster.env)
 #   DEMO_AUTO     — 1 = без пауз и подтверждений
 #   DEMO_TEARDOWN — 0 = не удалять демо в конце (по умолчанию 1: удалить; без
 #                   DEMO_AUTO=1 — после подтверждения)
@@ -47,8 +52,12 @@
 set -euo pipefail
 
 NS=rt-system
-LAUNCHER_HOST="${LAUNCHER_HOST:-192.168.122.60}"
-NODE_IP="${NODE_IP:-192.168.122.95}"
+# shellcheck source=lib/config.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
+# Адреса из cluster.env (env имеет приоритет) — до любого обращения к launcher'у.
+rt_load_config
+rt_require LAUNCHER_HOST NODE_IP
+rt_validate
 DEMO_AUTO="${DEMO_AUTO:-0}"
 DEMO_TEARDOWN="${DEMO_TEARDOWN:-1}"
 READY_TIMEOUT="${READY_TIMEOUT:-300}"

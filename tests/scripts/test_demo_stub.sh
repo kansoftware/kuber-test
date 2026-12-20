@@ -37,6 +37,8 @@
 #   л  живой на момент команды worker не ответил — ✗ с его именем, exit 1
 #   м  шина пропала после preflight: уменьшение 30 → 10 проходит, увеличение
 #      10 → 20 — 409, ✗ POST, exit 1
+#   cluster.env: адреса — из фиктивного $WORK/cluster.env (RT_CONFIG); без конфига
+#      demo.sh и teardown.sh — exit 1 с подсказкой cp, teardown.sh --help — exit 0
 #   teardown: логи сохраняются в LOG_DIR; kubectl logs падает — предупреждение,
 #      teardown продолжается, exit 0
 # Условия expect вычисляются через eval позже, поэтому в одинарных кавычках.
@@ -49,6 +51,23 @@ trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/bin"
 mkdir -p "$BIN"
 export STATE="$WORK/state.json"
+
+# Фиктивный cluster.env: локальный cluster.env разработчика и его окружение на тест
+# не влияют (значения стенда из окружения сбрасываются, конфиг — только из $WORK).
+unset CONTROL_HOST CONTROL_IP WORKER1_HOST WORKER1_IP WORKER2_HOST WORKER2_IP \
+      SSH_USER NFS_PATH NFS_NET NFS_SERVER LAUNCHER_HOST NODE_IP NODES
+cat >"$WORK/cluster.env" <<'EOF'
+CONTROL_HOST=stub-cp
+CONTROL_IP=203.0.113.10
+WORKER1_HOST=stub-w1
+WORKER1_IP=203.0.113.21
+WORKER2_HOST=stub-w2
+WORKER2_IP=203.0.113.22
+SSH_USER=stub
+NFS_PATH=/srv/rt-shared
+NFS_NET=203.0.113.0/24
+EOF
+export RT_CONFIG="$WORK/cluster.env"
 
 # --- фейковый curl (launcher) ---------------------------------------------------------
 cat >"$BIN/curl" <<'PYEOF'
@@ -419,6 +438,21 @@ run_demo m "" DEMO_AUTO=1
 expect "exit 1" '[ $RC -eq 1 ]'
 expect "30 → 10 без шины: ✓ POST и Deployment'ов 10" 'has m "✓ worker Deployment'"'"'ов: 10 (цель 10)" && grep -q "^✓ POST /api/workers выполнен" "$WORK/m.out"'
 expect "10 → 20 без шины: HTTP 409, ✗ POST" 'has m "(HTTP 409)" && grep -q "^✗ POST /api/workers выполнен" "$WORK/m.out" && has m "✗ worker Deployment'"'"'ов: 10 (цель 20)"'
+
+echo "cluster.env: адреса из конфига, нет конфига — exit 1 с подсказкой"
+expect "NODE_IP из cluster.env (WORKER1_IP) в шаге 2" 'has a "(узел 203.0.113.21)"'
+state '{}'
+run_demo cfg_missing "" DEMO_AUTO=1 RT_CONFIG="$WORK/nonexistent.env" LAUNCHER_HOST=
+expect "demo.sh без конфига: exit 1" '[ $RC -eq 1 ]'
+expect "demo.sh без конфига: подсказка cp" 'has cfg_missing "ОШИБКА: не задано LAUNCHER_HOST" && has cfg_missing "cp cluster.env.example cluster.env"'
+expect "demo.sh без конфига: до обращения к launcher'у" '! has cfg_missing "Шаг"'
+env PATH="$BIN:$PATH" LOG_DIR="$WORK" RT_CONFIG="$WORK/nonexistent.env" \
+    bash "$ROOT/scripts/teardown.sh" >"$WORK/t_cfg.out" 2>&1
+RC=$?
+expect "teardown.sh без конфига: exit 1 с подсказкой" '[ $RC -eq 1 ] && has t_cfg "ОШИБКА: не задано LAUNCHER_HOST" && has t_cfg "cp cluster.env.example cluster.env"'
+env RT_CONFIG="$WORK/nonexistent.env" bash "$ROOT/scripts/teardown.sh" --help >"$WORK/t_help.out" 2>&1
+RC=$?
+expect "teardown.sh --help без конфига: exit 0, шапка целиком" '[ $RC -eq 0 ] && has t_help "Удаление демо rt-demo." && has t_help "LOG_DIR (каталог для логов" && ! grep -q "^set -euo" "$WORK/t_help.out"'
 
 echo "teardown: логи launcher'а"
 state '{}'
