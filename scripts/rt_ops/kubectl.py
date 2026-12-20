@@ -2,6 +2,9 @@
 
 Заменяет ``K="kubectl -n $NS"`` и хелперы demo.sh:
 
+* строка под ``set -e`` — :meth:`Kubectl.must` (вывод наследуется,
+  ошибка — выход с кодом команды); :meth:`Kubectl.inherit` — то же
+  без выхода;
 * ``run "$K …"`` — :meth:`Kubectl.show` (строка ``$ kubectl -n NS …``,
   вывод команды, при ошибке ``(команда завершилась с кодом N)``);
 * ``worker_deploy_count`` — :meth:`Kubectl.count` (ошибка — 0);
@@ -13,6 +16,7 @@ import shlex
 from dataclasses import dataclass
 
 from rt_ops.console import YELLOW, Console
+from rt_ops.errors import CommandFailedError
 from rt_ops.runtime import Completed, Runtime
 
 # Поля pod'а через «|»: имя, узел, фаза, deletionTimestamp (как в demo.sh).
@@ -72,6 +76,31 @@ class Kubectl:
         return self._rt.runner.run(
             self.argv(*args, namespaced=namespaced), timeout=timeout
         )
+
+    def inherit(
+        self, *args: str, namespaced: bool = True, stdin: str | None = None
+    ) -> int:
+        """Выполняет команду с унаследованным stdout/stderr; код выхода.
+
+        Для долгих команд (delete, rollout): вывод не буферизуется.
+        """
+        res = self._rt.runner.run(
+            self.argv(*args, namespaced=namespaced),
+            stdin_text=stdin,
+            capture=False,
+        )
+        return res.rc
+
+    def must(
+        self, *args: str, namespaced: bool = True, stdin: str | None = None
+    ) -> None:
+        """Как строка под ``set -e``: ошибка — выход с кодом команды.
+
+        Вывод наследуется; код ≠ 0 — :class:`CommandFailedError`.
+        """
+        rc = self.inherit(*args, namespaced=namespaced, stdin=stdin)
+        if rc != 0:
+            raise CommandFailedError(rc)
 
     def show(self, *args: str, namespaced: bool = True) -> int:
         """Как ``run "$K …"`` в demo.sh: показать, выполнить, вывести.

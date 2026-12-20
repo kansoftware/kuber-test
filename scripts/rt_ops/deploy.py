@@ -27,10 +27,12 @@ from pathlib import Path
 from rt_ops import clusterenv
 from rt_ops.console import Console
 from rt_ops.constants import CSRF_HEADER, LAUNCHER_PORT, MAX_WORKERS, NS
-from rt_ops.errors import CommandFailedError, OpsError, UsageError
+from rt_ops.errors import OpsError
+from rt_ops.handler import help_only
 from rt_ops.kubectl import Kubectl
 from rt_ops.launcher_api import LauncherClient
 from rt_ops.runtime import Runtime
+from rt_ops.settings import env_seconds
 
 HELP = """\
 Развёртывание демо rt-demo: применение манифестов k8s/ (PV — с подстановкой
@@ -170,18 +172,10 @@ def total_workers(rt: Runtime, con: Console, k8s_dir: Path) -> int:
 
 def _timeouts(rt: Runtime) -> dict[str, int]:
     """Таймауты из env (пусто — по умолчанию); не целое — OpsError."""
-    result = {}
-    for name, default in TIMEOUTS.items():
-        value = rt.env.get(name, "")
-        if not value:
-            result[name] = default
-        elif _DIGITS.fullmatch(value):
-            result[name] = int(value, 10)
-        else:
-            raise OpsError(
-                f"{name} должно быть целым числом секунд, получено '{value}'"
-            )
-    return result
+    return {
+        name: env_seconds(rt.env, name, default)
+        for name, default in TIMEOUTS.items()
+    }
 
 
 def check_template(text: str) -> bool:
@@ -247,20 +241,13 @@ class _Deploy:
         self, *args: str, namespaced: bool = True, stdin: str | None = None
     ) -> int:
         """Команда с унаследованным выводом; возвращает код."""
-        res = self.rt.runner.run(
-            self.k.argv(*args, namespaced=namespaced),
-            stdin_text=stdin,
-            capture=False,
-        )
-        return res.rc
+        return self.k.inherit(*args, namespaced=namespaced, stdin=stdin)
 
     def must(
         self, *args: str, namespaced: bool = True, stdin: str | None = None
     ) -> None:
         """Как строка под ``set -e``: ошибка — выход с кодом команды."""
-        rc = self.shown(*args, namespaced=namespaced, stdin=stdin)
-        if rc != 0:
-            raise CommandFailedError(rc)
+        self.k.must(*args, namespaced=namespaced, stdin=stdin)
 
     # --- диагностика -------------------------------------------------------
 
@@ -532,20 +519,9 @@ class _Deploy:
         con.print("Сценарий демонстрации: scripts/demo.sh")
 
 
-def _parse_args(args: Sequence[str]) -> bool:
-    """Разбирает аргументы: True — справка; неизвестный — UsageError."""
-    for arg in args:
-        if arg in ("-h", "--help"):
-            return True
-        raise UsageError(
-            f"неизвестный аргумент: {arg} (допустимо: -h, --help)"
-        )
-    return False
-
-
 def run(args: Sequence[str], rt: Runtime) -> int:
     """Подкоманда deploy: развернуть демо и дождаться готовности."""
-    if _parse_args(args):
+    if help_only(args):
         rt.stdout.write(HELP)
         rt.stdout.flush()
         return 0

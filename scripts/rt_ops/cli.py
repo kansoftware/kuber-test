@@ -7,14 +7,12 @@
 """
 
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
-from rt_ops import deploy
-from rt_ops.errors import CommandFailedError, OpsError, UsageError
+from rt_ops import demo, deploy, teardown
+from rt_ops.errors import UsageError
+from rt_ops.handler import Handler, run_guarded
 from rt_ops.runtime import Runtime
-
-# Обработчик подкоманды: (аргументы после имени, runtime) -> код выхода.
-Handler = Callable[[Sequence[str], Runtime], int]
 
 USAGE = """\
 Использование: rt-ops.py <подкоманда> [аргументы]
@@ -26,19 +24,10 @@ USAGE = """\
 """
 
 
-def _not_ported(name: str) -> Handler:
-    """Заглушка подкоманды, которая ещё не перенесена на Python."""
-
-    def handler(args: Sequence[str], rt: Runtime) -> int:
-        raise OpsError(f"подкоманда {name} ещё не перенесена на Python")
-
-    return handler
-
-
 COMMANDS: dict[str, Handler] = {
     "deploy": deploy.run,
-    "demo": _not_ported("demo"),
-    "teardown": _not_ported("teardown"),
+    "demo": demo.run,
+    "teardown": teardown.run,
 }
 
 
@@ -66,16 +55,7 @@ def _dispatch(argv: Sequence[str], rt: Runtime) -> int:
 def run(argv: Sequence[str], rt: Runtime) -> int:
     """Выполняет подкоманду из argv и возвращает код выхода."""
     try:
-        return _dispatch(argv, rt)
-    except OpsError as exc:
-        rt.stdout.flush()
-        rt.stderr.write(f"ОШИБКА: {exc.message}\n")
-        rt.stderr.flush()
-        return exc.code
-    except CommandFailedError as exc:
-        rt.stdout.flush()
-        rt.stderr.flush()
-        return exc.code
+        return run_guarded(_dispatch, argv, rt)
     except KeyboardInterrupt:
         return 130
 

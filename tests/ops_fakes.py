@@ -18,7 +18,10 @@ JSON в ``$STATE``) и обработчики, сопоставляющие за
 ``restart_on_broadcast``, ``restart_keep_seq``, ``replies``,
 ``extra_reply``, ``no_reply``; счётчик ``bootstrap_calls``.
 Дополнительно (нет в stub-тесте): ``launcher_down`` — launcher не
-отвечает ни на что; ``namespace`` — False, если namespace нет.
+отвечает ни на что; ``namespace`` — False, если namespace нет;
+``teardown_codes`` — HTTP-коды POST /api/teardown по очереди (пусто —
+200); ``pods_left`` — сколько pod'ов осталось, по очереди для каждого
+``get pods --no-headers`` (пусто — 0).
 
 Для deploy: ``fail`` — {префикс команды: код} (``"version"``,
 ``"rollout status"``, ``"apply -f -"`` …), такая команда завершается
@@ -139,6 +142,8 @@ class FakeCluster:
         # HTTP-запроса по часам (параллельно requests).
         self.stdins: list[str | None] = []
         self.request_times: list[float] = []
+        self.request_timeouts: list[float] = []
+        self.request_urls: list[str] = []
         # Куда пишет команда с capture=False (задаёт make_runtime).
         self.stdout: TextIO = io.StringIO()
         self.stderr: TextIO = io.StringIO()
@@ -287,7 +292,12 @@ class FakeCluster:
         elif method == "POST" and path == "/api/bus/broadcast":
             code, body = self._broadcast(data)
         elif method == "POST" and path == "/api/teardown":
-            body = {"deleted": {}}
+            codes = st.get("teardown_codes") or []
+            code = codes.pop(0) if codes else 200
+            if code == 409:
+                body = {"error": "bootstrap ещё выполняется"}
+            else:
+                body = {"deleted": {}}
         else:
             code, body = 404, {"error": "not found"}
         return HttpResult(code, json.dumps(body, ensure_ascii=False))
@@ -304,6 +314,8 @@ class FakeCluster:
         path = urlsplit(url).path or "/"
         self.requests.append((method, path, dict(headers), body))
         self.request_times.append(self.clock.monotonic())
+        self.request_timeouts.append(timeout)
+        self.request_urls.append(url)
         if self.st.get("launcher_down"):
             return HttpResult(None, "")
         if method != "GET" and headers.get("X-RT-Demo") != "1":
@@ -388,7 +400,9 @@ class FakeCluster:
                 st["status_fail"] = 3
             return Completed(0, "[stub kubectl] " + s + "\n", "")
         if s.startswith("get pods --no-headers"):
-            return Completed(0, "", "")  # teardown: pod'ов не осталось
+            left = st.get("pods_left") or []
+            n = left.pop(0) if left else 0  # teardown: сколько pod'ов
+            return Completed(0, "rt-worker-001-x   1/1   Running\n" * n, "")
         if s.startswith(("get namespace", "get ns")):
             ok = st.get("namespace", True)
             phase = st.get("ns_phase", "Active") if "jsonpath" in s else ""
