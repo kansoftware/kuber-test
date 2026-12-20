@@ -55,6 +55,10 @@ class FakeClock:
         """Возвращает текущее «время» в секундах."""
         return self.now
 
+    def monotonic(self) -> float:
+        """То же, что time(): часы для rt_ops (протокол Clock)."""
+        return self.now
+
     def sleep(self, sec: float) -> None:
         """Записывает паузу и мгновенно сдвигает время на sec секунд."""
         self.sleeps.append(sec)

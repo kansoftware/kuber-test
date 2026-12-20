@@ -5,7 +5,7 @@
 target-version = "py311"
 # PEP 8: максимальная длина строки — 79 символов.
 line-length = 79
-src = ["app", "tests"]
+src = ["app", "tests", "scripts"]
 extend-exclude = ["legacy"]
 
 [tool.ruff.format]
@@ -31,11 +31,11 @@ ignore = [
 convention = "pep257"
 
 [tool.ruff.lint.isort]
-known-first-party = ["rt_demo"]
+known-first-party = ["rt_demo", "rt_ops"]
 
 [tool.mypy]
 python_version = "3.11"
-mypy_path = "app:tests"
+mypy_path = "app:tests:scripts"
 strict = true
 # redis, kubernetes и flask на хосте не установлены (ленивый импорт).
 ignore_missing_imports = true
