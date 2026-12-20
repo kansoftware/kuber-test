@@ -164,9 +164,15 @@ cp cluster.env.example cluster.env
 $EDITOR cluster.env
 ```
 
-`cluster.env` не хранится в git (`.gitignore`). Скрипты подключают
-`scripts/lib/config.sh`, который читает файл через `source`. Встроенных значений по
-умолчанию для хостов и IP нет.
+`cluster.env` не хранится в git (`.gitignore`). Встроенных значений по
+умолчанию для хостов и IP нет. `cluster.env` не исполняется: `scripts/lib/config.sh` читает его построчно (скрипты
+`setup-nfs.sh` и `load-image.sh` работают от root). Формат: пустые строки,
+комментарии `#`, строки `KEY=value` (пробелы вокруг `=` допустимы; значение с
+пробелами — в `"..."` или `'...'`, содержимое берётся буквально, `$VAR` и `$(...)`
+не раскрываются). Принимаются только ключи из таблиц ниже; неизвестный ключ или
+другая строка — ошибка с номером строки. Файл, доступный на запись группе или
+остальным (`chmod go-w cluster.env`) либо принадлежащий постороннему пользователю
+(не текущему, не root и не `$SUDO_USER`), отклоняется.
 
 Ключи (значения — пример из `cluster.env.example`):
 
@@ -208,10 +214,12 @@ $EDITOR cluster.env
 - **Значение не задано** — скрипт завершается с кодом 1 до обращения к кластеру
   или узлам и выводит, например:
   `ОШИБКА: не задано LAUNCHER_HOST (файл …/cluster.env не найден); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)`.
-- **Формат** непустых значений проверяется: хосты и IP (`CONTROL_*`, `WORKER*`,
-  `NFS_SERVER`, `LAUNCHER_HOST`, `NODE_IP`, каждый узел из `NODES`) —
-  `^[A-Za-z0-9.:-]+$`; `NFS_PATH` — `^/[A-Za-z0-9._/-]*$`; `NFS_NET` — `^[0-9./]+$`;
-  `SSH_USER` — `^[a-z_][a-z0-9_-]*$`. Ошибка формата — `exit 1`.
+- **Формат** непустых значений, которые использует скрипт, проверяется: хосты и IP
+  (`CONTROL_*`, `WORKER*`, `NFS_SERVER`, `LAUNCHER_HOST`, `NODE_IP`, каждый узел из
+  `NODES`) — `^[A-Za-z0-9.:-]+$`; `NFS_PATH`/`EXPORT_DIR` — абсолютный путь из
+  `[A-Za-z0-9._/-]`, не `/` и без компонентов `.` и `..`; `NFS_NET`/`EXPORT_NET` —
+  `^[0-9./]+$`; `SSH_USER` — `^[a-z_][a-z0-9_-]*$`. Ошибка формата — `exit 1`.
+  Неверный ключ, который скрипт не использует, ему не мешает.
 - **sudo:** `setup-nfs.sh` и `load-image.sh` запускаются через `sudo` и читают
   `cluster.env` сами. Обычный `sudo` не передаёт `RT_CONFIG` из окружения
   пользователя, поэтому читается `<repo>/cluster.env`. Другой файл:
@@ -372,10 +380,11 @@ scripts/deploy.sh
 4. **Применение манифестов:** `kubectl apply -f k8s/00-namespace.yaml`, затем
    `k8s/10-shared-storage.yaml` с подстановкой `NFS_SERVER`/`NFS_PATH` (через
    `sed` в `kubectl apply -f -`; сам файл не меняется), затем остальные файлы
-   `k8s/*.yaml` (`20-rbac`, `30-launcher`, `40-networkpolicy`). Если подставить
-   значения не удалось (в файле нет строк `server: __NFS_SERVER__` и
-   `path: __NFS_PATH__`) или после подстановки остались плейсхолдеры `__NFS_*`,
-   скрипт завершается с ошибкой. Применять `k8s/10-shared-storage.yaml` (и
+   `k8s/*.yaml` (`20-rbac`, `30-launcher`, `40-networkpolicy`). До подстановки
+   проверяется шаблон: ровно по одной строке `server: __NFS_SERVER__` и
+   `path: __NFS_PATH__` и никаких других плейсхолдеров `__NFS_*` вне комментариев;
+   после подстановки — что поля `server`/`path` равны `NFS_SERVER`/`NFS_PATH`.
+   Иначе скрипт завершается с ошибкой. Применять `k8s/10-shared-storage.yaml` (и
    `kubectl apply -f k8s/`) вручную нельзя: в файле плейсхолдеры, а не адрес NFS.
 5. **Ожидание лаунчера:** `kubectl -n rt-system rollout status deploy/rt-launcher --timeout=180s`.
 6. **Ожидание появления Job `bus-initializer`** (до `JOB_APPEAR_TIMEOUT` с).

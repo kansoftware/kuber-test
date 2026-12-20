@@ -57,7 +57,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
 # Адреса из cluster.env (env имеет приоритет) — до любого обращения к launcher'у.
 rt_load_config
 rt_require LAUNCHER_HOST NODE_IP
-rt_validate
+rt_validate LAUNCHER_HOST NODE_IP
 DEMO_AUTO="${DEMO_AUTO:-0}"
 DEMO_TEARDOWN="${DEMO_TEARDOWN:-1}"
 READY_TIMEOUT="${READY_TIMEOUT:-300}"

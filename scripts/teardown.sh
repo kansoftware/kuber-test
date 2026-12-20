@@ -53,7 +53,7 @@ done
 source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
 rt_load_config
 rt_require LAUNCHER_HOST
-rt_validate
+rt_validate LAUNCHER_HOST
 
 say() { printf '\n==> %s\n' "$*"; }
 

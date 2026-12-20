@@ -10,6 +10,8 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 LIB="$ROOT/scripts/lib/config.sh"
+# config.sh отклоняет cluster.env, доступный на запись группе/остальным.
+umask 022
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
@@ -112,6 +114,84 @@ expect "NODES=\"ok bad|x\": exit 1 с именем и значением" \
     '[ $RC -eq 1 ] && has bad_nodes "NODES" && has bad_nodes "bad|x" && ! has bad_nodes "дошли"'
 run empty_ok "$WORK/nope.env" 'rt_validate; echo valid'
 expect "пустые значения не проверяются" '[ $RC -eq 0 ] && has empty_ok "valid"'
+
+echo "пустая переменная окружения не перекрывает файл"
+run emptyenv "$WORK/full.env" 'echo "$CONTROL_IP|$SSH_USER"' CONTROL_IP= SSH_USER=
+expect "значения из файла" '[ $RC -eq 0 ] && [ "$(out emptyenv)" = "10.99.0.1|tester" ]'
+
+echo "разбор файла без исполнения"
+cat >"$WORK/syntax.env" <<'EOF'
+
+   # комментарий с отступом
+CONTROL_HOST=cfgtest-cp
+  CONTROL_IP = 10.99.0.1   
+NODES="cfgtest-w1 cfgtest-w2"
+SSH_USER='tester'
+NFS_NET=10.99.0.0/24   # хвостовой комментарий
+NFS_PATH="/srv/with # hash"
+EOF
+run syntax "$WORK/syntax.env" 'echo "[$CONTROL_HOST|$CONTROL_IP|$NODES|$SSH_USER|$NFS_NET|$NFS_PATH]"'
+expect "пробелы, кавычки, комментарии" \
+    '[ $RC -eq 0 ] && [ "$(out syntax)" = "[cfgtest-cp|10.99.0.1|cfgtest-w1 cfgtest-w2|tester|10.99.0.0/24|/srv/with # hash]" ]'
+printf 'CONTROL_HOST="$(touch %s/pwned1)"\nCONTROL_IP="`touch %s/pwned2`"\n' "$WORK" "$WORK" >"$WORK/subst.env"
+run subst "$WORK/subst.env" 'printf "%s\n" "$CONTROL_HOST"'
+expect "\$(...) и \`...\` не выполняются, значение буквальное" \
+    '[ $RC -eq 0 ] && [ ! -e "$WORK/pwned1" ] && [ ! -e "$WORK/pwned2" ] && has subst "\$(touch"'
+printf 'CONTROL_HOST=cfgtest-cp\ntouch %s/pwned3\n' "$WORK" >"$WORK/cmd.env"
+run cmd "$WORK/cmd.env" 'echo дошли'
+expect "строка-команда: exit 1, номер строки, не выполнена" \
+    '[ $RC -eq 1 ] && has cmd "$WORK/cmd.env:2" && ! has cmd "дошли" && [ ! -e "$WORK/pwned3" ]'
+printf 'CONTROL_HOST=cfgtest-cp\nTOTAL_WORKERS=999\n' >"$WORK/unknown.env"
+run unknown "$WORK/unknown.env" 'echo дошли'
+expect "неизвестный ключ (TOTAL_WORKERS): exit 1 с именем ключа" \
+    '[ $RC -eq 1 ] && has unknown "TOTAL_WORKERS" && ! has unknown "дошли"'
+printf 'PATH=/tmp\n' >"$WORK/path.env"
+run pathkey "$WORK/path.env" 'echo дошли'
+expect "PATH из файла не принимается" '[ $RC -eq 1 ] && has pathkey "PATH" && ! has pathkey "дошли"'
+printf 'export CONTROL_HOST=cfgtest-cp\n' >"$WORK/export.env"
+run exportkw "$WORK/export.env" 'echo дошли'
+expect "export KEY=... не принимается" '[ $RC -eq 1 ] && ! has exportkw "дошли"'
+printf 'NODES=a b\n' >"$WORK/space.env"
+run space "$WORK/space.env" 'echo дошли'
+expect "пробел в значении без кавычек: exit 1" '[ $RC -eq 1 ] && has space "кавычк" && ! has space "дошли"'
+printf 'NODES="a b\n' >"$WORK/quote.env"
+run quote "$WORK/quote.env" 'echo дошли'
+expect "незакрытая кавычка: exit 1" '[ $RC -eq 1 ] && ! has quote "дошли"'
+
+echo "права на файл"
+cp "$WORK/full.env" "$WORK/perm.env"
+chmod 0666 "$WORK/perm.env"
+run perm_ow "$WORK/perm.env" 'echo дошли'
+expect "доступен на запись всем: exit 1 с подсказкой chmod" \
+    '[ $RC -eq 1 ] && has perm_ow "chmod go-w" && ! has perm_ow "дошли"'
+chmod 0664 "$WORK/perm.env"
+run perm_gw "$WORK/perm.env" 'echo дошли'
+expect "доступен на запись группе: exit 1" '[ $RC -eq 1 ] && ! has perm_gw "дошли"'
+chmod 0644 "$WORK/perm.env"
+run perm_ok "$WORK/perm.env" 'echo дошли'
+expect "0644: exit 0" '[ $RC -eq 0 ] && has perm_ok "дошли"'
+
+echo "rt_validate: только переданные ключи"
+run scoped "$WORK/full.env" 'rt_validate LAUNCHER_HOST NODE_IP; echo valid' 'SSH_USER=Bad User' 'NFS_NET=x;y' NFS_PATH=/
+expect "неверные неиспользуемые ключи не мешают" '[ $RC -eq 0 ] && has scoped "valid"'
+run bad_user "$WORK/full.env" 'rt_validate SSH_USER; echo дошли' 'SSH_USER=Bad User'
+expect "SSH_USER=\"Bad User\": exit 1" '[ $RC -eq 1 ] && has bad_user "SSH_USER" && ! has bad_user "дошли"'
+run bad_net "$WORK/full.env" 'rt_validate NFS_NET; echo дошли' 'NFS_NET=10.0.0.0/24;x'
+expect "NFS_NET=10.0.0.0/24;x: exit 1" '[ $RC -eq 1 ] && has bad_net "NFS_NET" && ! has bad_net "дошли"'
+for p in / /../../etc /srv/./x /srv/.. // ; do
+    run bad_p "$WORK/full.env" 'rt_validate NFS_PATH; echo дошли' "NFS_PATH=$p"
+    expect "NFS_PATH=$p: exit 1" '[ $RC -eq 1 ] && ! has bad_p "дошли"'
+done
+for p in /srv/rt-shared /srv/rt-shared/ /srv/a.b/..c; do
+    run ok_p "$WORK/full.env" 'rt_validate NFS_PATH; echo valid' "NFS_PATH=$p"
+    expect "NFS_PATH=$p: допустим" '[ $RC -eq 0 ] && has ok_p "valid"'
+done
+run export_vars "$WORK/full.env" 'EXPORT_DIR=/srv/../x EXPORT_NET=10.0.0.0/8; rt_validate EXPORT_DIR EXPORT_NET; echo дошли'
+expect "EXPORT_DIR проверяется как путь" '[ $RC -eq 1 ] && has export_vars "EXPORT_DIR" && ! has export_vars "дошли"'
+run export_net "$WORK/full.env" 'EXPORT_DIR=/srv/x EXPORT_NET="a b"; rt_validate EXPORT_DIR EXPORT_NET; echo дошли'
+expect "EXPORT_NET проверяется как сеть" '[ $RC -eq 1 ] && has export_net "EXPORT_NET" && ! has export_net "дошли"'
+run unknown_v "$WORK/full.env" 'rt_validate TOTAL_WORKERS; echo дошли'
+expect "rt_validate с неизвестным именем: exit 1" '[ $RC -eq 1 ] && ! has unknown_v "дошли"'
 
 echo "rt_is_local_node"
 run local "$WORK/full.env" '

@@ -639,9 +639,9 @@ Flask на `0.0.0.0:8080` в поде (встроенный сервер werkzeu
 
 ```bash
 curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' \
-     -d '{"count":10}' http://$LAUNCHER_HOST:10080/api/workers
-curl -X DELETE -H 'X-RT-Demo: 1' http://$LAUNCHER_HOST:10080/api/workers/rt-worker-010
-curl -X POST -H 'X-RT-Demo: 1' http://$LAUNCHER_HOST:10080/api/teardown
+     -d '{"count":10}' http://<LAUNCHER_HOST>:10080/api/workers
+curl -X DELETE -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/workers/rt-worker-010
+curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/teardown
 ```
 
 Во всех строках с `POST`/`DELETE` возможен также `403` — нет заголовка
@@ -913,25 +913,33 @@ logs` в `teardown.sh` (только предупреждение). Ожидае
 source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
 rt_load_config
 rt_require LAUNCHER_HOST NODE_IP   # ключи, нужные этому скрипту
-rt_validate
+rt_validate LAUNCHER_HOST NODE_IP  # формат тех же ключей
 ```
 
-- `rt_load_config` — запоминает **непустые** значения ключей из окружения, делает
-  `source` файла `${RT_CONFIG:-<repo>/cluster.env}` (если он есть) и возвращает
-  значения окружения поверх файла: env > файл, пустая переменная окружения файл не
-  переопределяет. Затем вычисляет незаданные производные: `NFS_SERVER` и
+- `rt_load_config` — читает файл `${RT_CONFIG:-<repo>/cluster.env}` (если он есть)
+  **без исполнения**: построчный разбор `KEY=value`, только ключи из белого списка
+  (`_RT_KEYS`, `_RT_DERIVED`), значения буквальные (кавычки `"..."`/`'...'` снимаются,
+  `$VAR`/`$(...)` не раскрываются), любая другая строка — `exit 1` с `файл:строка`.
+  Перед разбором проверяются права: файл не должен быть доступен на запись группе и
+  остальным, владелец — текущий пользователь, root или `$SUDO_UID`. Ключ, заданный
+  непустым в окружении, из файла не присваивается: env > файл, пустая переменная
+  окружения файл не переопределяет. Поскольку присваиваются только ключи из списка,
+  переменные скрипта (`TOTAL_WORKERS`, `NS`, `PATH` и т. п.) файлом не меняются. Затем вычисляет незаданные производные: `NFS_SERVER` и
   `LAUNCHER_HOST` ← `CONTROL_IP`, `NODE_IP` ← `WORKER1_IP`, `NODES` ←
   `"WORKER1_HOST WORKER2_HOST"`. `<repo>` — от `BASH_SOURCE` библиотеки
-  (`scripts/lib/../..`, без влияния `CDPATH`), а не от текущего каталога. Файл
-  `cluster.env` исполняется через `source` (в том числе под `sudo`, от root),
-  поэтому в нём должны быть только присваивания ключей `KEY=value`.
+  (`scripts/lib/../..`, без влияния `CDPATH`), а не от текущего каталога. Разбор без
+  `source` важен потому, что `setup-nfs.sh` и `load-image.sh` работают от root.
 - `rt_require VAR...` — для каждой пустой переменной печатает
   `ОШИБКА: не задано VAR (в <файл> нет VAR | файл <файл> не найден); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)`
   и завершает скрипт с `exit 1`.
-- `rt_validate` — проверяет формат непустых значений: хосты и IP (`CONTROL_*`,
-  `WORKER*_HOST/IP`, `NFS_SERVER`, `LAUNCHER_HOST`, `NODE_IP` и каждый узел из
-  `NODES`) — `^[A-Za-z0-9.:-]+$`, `NFS_PATH` — `^/[A-Za-z0-9._/-]*$`, `NFS_NET` —
-  `^[0-9./]+$`, `SSH_USER` — `^[a-z_][a-z0-9_-]*$`; ошибка — `exit 1`. Это же
+- `rt_validate [VAR...]` — проверяет формат непустых значений перечисленных
+  переменных (скрипт передаёт те, что использует; без аргументов — все ключи; имя
+  вне таблицы `_RT_TYPE` — `exit 1`): хосты и IP (`CONTROL_*`, `WORKER*_HOST/IP`,
+  `NFS_SERVER`, `LAUNCHER_HOST`, `NODE_IP` и каждый узел из `NODES`) —
+  `^[A-Za-z0-9.:-]+$`, `NFS_PATH`/`EXPORT_DIR` — абсолютный путь из `[A-Za-z0-9._/-]`,
+  не `/` и без компонентов `.`/`..` (в `setup-nfs.sh` путь уходит в `mkdir -p` и
+  `chmod 0777` от root), `NFS_NET`/`EXPORT_NET` — `^[0-9./]+$`, `SSH_USER` —
+  `^[a-z_][a-z0-9_-]*$`; ошибка — `exit 1`. Это же
   гарантирует, что в `NFS_SERVER`/`NFS_PATH` нет символов, особых для `sed` в
   `deploy.sh`.
 - `rt_is_local_node NODE` — истина, если `NODE` — текущая машина (`hostname -s`,
@@ -964,8 +972,11 @@ tests/scripts/test_config_sh.sh   # exit 0, если все проверки п�
 
 Каждая проверка идёт в отдельном подшелле: ключи конфигурации снимаются из
 окружения, конфиг берётся из временного файла через `RT_CONFIG` с фиктивными
-адресами. Проверяются: чтение файла, приоритет env над файлом, производные
-значения, сообщения `rt_require` (нет файла / нет ключа), форматы `rt_validate`,
+адресами. Проверяются: чтение файла, приоритет env над файлом (в том числе пустая
+переменная окружения), производные значения, разбор без исполнения (`$(...)` не
+выполняется, строки-команды, неизвестные ключи, `export`, незакрытые кавычки —
+ошибка), проверка прав файла, сообщения `rt_require` (нет файла / нет ключа), форматы
+`rt_validate` (только переданные ключи, `SSH_USER`, `NFS_NET`, пути `/` и `..`),
 `rt_is_local_node` и то, что `ROOT` вызывающего скрипта не меняется.
 `unittest discover` этот тест не запускает.
 

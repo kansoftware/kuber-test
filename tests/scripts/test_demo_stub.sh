@@ -46,6 +46,8 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# config.sh отклоняет cluster.env, доступный на запись группе/остальным.
+umask 022
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 BIN="$WORK/bin"

@@ -83,7 +83,7 @@ flowchart TB
 | `k8s/40-networkpolicy.yaml` | NetworkPolicy: к Redis-шине (6379) только поды демо (flannel её не применяет, см. [docs/deployment.md, 2.2](docs/deployment.md#22-networkpolicy-для-redis-шины)) |
 | `scripts/build-image.sh` | сборка образа (обычный пользователь, docker) |
 | `cluster.env.example` | образец `cluster.env`: имена и IP узлов стенда, пользователь ssh, параметры NFS (сам `cluster.env` в git не хранится) |
-| `scripts/lib/config.sh` | загрузка `cluster.env` для скриптов (подключается через `source`) |
+| `scripts/lib/config.sh` | загрузка `cluster.env` для скриптов (библиотека, подключается через `source`; сам `cluster.env` не исполняется) |
 | `scripts/setup-nfs.sh` | **root:** NFS-сервер на control-plane узле (`CONTROL_HOST`) и `nfs-common` на всех узлах |
 | `scripts/load-image.sh` | **root:** импорт образа в containerd на всех узлах |
 | `scripts/deploy.sh` | развёртывание и ожидание готовности |
@@ -177,7 +177,7 @@ Bootstrap предлагается только при структурной п
 Шаги `demo.sh` (время событий выводится в UTC):
 
 1. статус: `kubectl get pods -o wide`, сводка `/api/status`, `SCARD rt:workers`;
-2. `echo | nc $NODE_IP 10001` (а также 10002 и 10003), ответ `RT-SYSTEM-OK …`;
+2. `echo | nc <NODE_IP> 10001` (а также 10002 и 10003), ответ `RT-SYSTEM-OK …`;
 3. удаление пода `rt-worker-001` через API; Deployment пересоздаёт его, на шине видны `stopping` и `started`;
 4. масштабирование от фактического числа (30) до 10 воркеров;
 5. масштабирование до 20 воркеров;
@@ -241,8 +241,14 @@ Bootstrap предлагается только при структурной п
 cp cluster.env.example cluster.env   # затем впишите адреса своего стенда
 ```
 
-`cluster.env` исполняется через `source` (в том числе под `sudo`, от root), поэтому
-в нём должны быть только присваивания ключей `KEY=value`.
+`cluster.env` не исполняется: `scripts/lib/config.sh` читает его построчно (скрипты
+`setup-nfs.sh` и `load-image.sh` работают от root). Формат: пустые строки,
+комментарии `#`, строки `KEY=value` (пробелы вокруг `=` допустимы; значение с
+пробелами — в `"..."` или `'...'`, содержимое берётся буквально, `$VAR` и `$(...)`
+не раскрываются). Принимаются только ключи из таблиц ниже; неизвестный ключ или
+другая строка — ошибка с номером строки. Файл, доступный на запись группе или
+остальным (`chmod go-w cluster.env`) либо принадлежащий постороннему пользователю
+(не текущему, не root и не `$SUDO_USER`), отклоняется.
 
 Встроенных значений по умолчанию для хостов и IP в скриптах нет. Значения ниже —
 **пример** (значения `cluster.env.example`, примерный стенд):
@@ -285,9 +291,10 @@ cp cluster.env.example cluster.env   # затем впишите адреса с
   расположению скрипта, а не по текущему каталогу. Другой файл:
   `RT_CONFIG=/путь/cluster.env scripts/deploy.sh`.
 - **Нет значения** — скрипт завершается с кодом 1 до обращения к кластеру или узлам и
-  подсказывает `cp cluster.env.example cluster.env`. Формат значений проверяется:
-  хосты и IP — `^[A-Za-z0-9.:-]+$` (также каждый узел в `NODES`), `NFS_PATH` — абсолютный
-  путь `^/[A-Za-z0-9._/-]*$`, `NFS_NET` — `^[0-9./]+$`, `SSH_USER` — `^[a-z_][a-z0-9_-]*$`.
+  подсказывает `cp cluster.env.example cluster.env`. Формат проверяется только у значений,
+  которые использует скрипт: хосты и IP — `^[A-Za-z0-9.:-]+$` (также каждый узел в `NODES`),
+  `NFS_PATH`/`EXPORT_DIR` — абсолютный путь из `[A-Za-z0-9._/-]`, не `/` и без компонентов
+  `.` и `..`, `NFS_NET`/`EXPORT_NET` — `^[0-9./]+$`, `SSH_USER` — `^[a-z_][a-z0-9_-]*$`.
 - **sudo:** `setup-nfs.sh` и `load-image.sh` сами читают `cluster.env`. Обычный `sudo`
   не передаёт `RT_CONFIG` из окружения пользователя, поэтому читается
   `<repo>/cluster.env`. Другой файл: `sudo RT_CONFIG=/путь/cluster.env scripts/setup-nfs.sh`
@@ -299,7 +306,7 @@ cp cluster.env.example cluster.env   # затем впишите адреса с
 
 ## HTTP API лаунчера
 
-Базовый адрес: `http://$LAUNCHER_HOST:10080` (`LAUNCHER_HOST` — см. [Конфигурация стенда](#конфигурация-стенда)). Тела запросов в JSON
+Базовый адрес: `http://<LAUNCHER_HOST>:10080` (`LAUNCHER_HOST` — см. [Конфигурация стенда](#конфигурация-стенда)). Тела запросов в JSON
 (`Content-Type: application/json`). Каждый изменяющий запрос (все `POST` и `DELETE`)
 должен содержать заголовок **`X-RT-Demo: 1`**, иначе ответ `403 {"error": …}`. Дашборд
 и скрипты отправляют его сами. Это защита только от CSRF (чужая веб-страница в браузере
@@ -322,9 +329,9 @@ cp cluster.env.example cluster.env   # затем впишите адреса с
 Примеры:
 
 ```bash
-curl -s http://$LAUNCHER_HOST:10080/api/status | python3 -m json.tool | less
-curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":10}' http://$LAUNCHER_HOST:10080/api/workers
-curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"ping"}' http://$LAUNCHER_HOST:10080/api/bus/broadcast
+curl -s http://<LAUNCHER_HOST>:10080/api/status | python3 -m json.tool | less
+curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":10}' http://<LAUNCHER_HOST>:10080/api/workers
+curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"ping"}' http://<LAUNCHER_HOST>:10080/api/bus/broadcast
 ```
 
 ## Конфигурация
@@ -348,7 +355,7 @@ curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"p
 - [ ] `python3 -m unittest discover -s tests` — тесты проходят на хосте.
 - [ ] `kubectl -n rt-system get pods -o wide`: redis-bus Running, Job `bus-initializer`
       Completed, 30 воркеров Running минимум на двух узлах.
-- [ ] `echo | nc $NODE_IP 10001` возвращает строку `RT-SYSTEM-OK …`.
+- [ ] `echo | nc <NODE_IP> 10001` возвращает строку `RT-SYSTEM-OK …`.
 - [ ] `kubectl -n rt-system exec deploy/redis-bus -- redis-cli SCARD rt:workers` возвращает `30`.
 - [ ] `kubectl exec` в два воркера на разных узлах: `ls /shared/workers` показывает одинаковое содержимое.
 - [ ] `POST /api/pods/<pod>/delete`: на шине событие `stopping`, через несколько секунд новый под и событие `started`.
@@ -366,11 +373,11 @@ curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"cmd":"p
 |---------|-------------------|
 | Браузер: `ERR_UNSAFE_PORT` на `:10080` | используйте `kubectl -n rt-system port-forward --address 0.0.0.0 svc/rt-launcher 8080:8080` (см. выше) |
 | `ErrImageNeverPull` | образа нет в containerd на узле: `sudo scripts/load-image.sh` |
-| `ContainerCreating`, `mount failed` / `wrong fs type` | на узле нет `nfs-common` или NFS не работает: `sudo scripts/setup-nfs.sh`, `showmount -e $NFS_SERVER` |
+| `ContainerCreating`, `mount failed` / `wrong fs type` | на узле нет `nfs-common` или NFS не работает: `sudo scripts/setup-nfs.sh`, `showmount -e <NFS_SERVER>` |
 | `deploy.sh`: namespace `Terminating` | `kubectl wait --for=delete namespace/rt-system --timeout=300s`, затем снова `scripts/deploy.sh` |
 | `Insufficient memory` / `OOMKilled` | уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml`, выполните `kubectl apply`, затем `POST /api/workers {"count":15}` |
 | Лаунчер в `CrashLoopBackOff` | `kubectl -n rt-system logs deploy/rt-launcher --previous`; проверьте RBAC и env |
-| Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` (увеличение) → 409 «шина не развёрнута», broadcast → 503 «шина недоступна… Если шина не развёрнута, выполните POST /api/bootstrap» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://$LAUNCHER_HOST:10080/api/bootstrap`. `demo.sh` предлагает это сам |
+| Дашборд: шина `down`, живых по heartbeat 0; `POST /api/workers` (увеличение) → 409 «шина не развёрнута», broadcast → 503 «шина недоступна… Если шина не развёрнута, выполните POST /api/bootstrap» | шины нет (например, после `POST /api/teardown`, фаза `torn-down`): `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/bootstrap`. `demo.sh` предлагает это сам |
 | `demo.sh` завершился с кодом 1 | в конце вывода есть строка `Проверок: N, ошибок: M` и список `✗`; разберите шаги, отмеченные `✗` |
 | Нужны логи лаунчера после teardown | `teardown.sh` сохраняет их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` |
 | В `events.log` NUL-байты или пропавшие строки | так было до блокировки записей (`fcntl.lockf`). Старый файл можно очистить: `sudo truncate -s0 <NFS_PATH>/events.log` (bus-initializer его только дописывает) |

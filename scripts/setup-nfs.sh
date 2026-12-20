@@ -32,16 +32,8 @@ SSH_USER="${SSH_USER:-${SUDO_USER:-}}"
 EXPORT_DIR="${EXPORT_DIR:-${NFS_PATH:-}}"
 EXPORT_NET="${EXPORT_NET:-${NFS_NET:-}}"
 rt_require SSH_USER NODES EXPORT_DIR EXPORT_NET
-rt_validate
-# Явные EXPORT_DIR/EXPORT_NET rt_validate не проверяет — проверяем используемые значения.
-if ! [[ "$EXPORT_DIR" =~ ^/[A-Za-z0-9._/-]*$ ]]; then
-    echo "ОШИБКА: EXPORT_DIR: неверный формат '$EXPORT_DIR' (ожидается абсолютный путь ^/[A-Za-z0-9._/-]*\$)" >&2
-    exit 1
-fi
-if ! [[ "$EXPORT_NET" =~ ^[0-9./]+$ ]]; then
-    echo "ОШИБКА: EXPORT_NET: неверный формат '$EXPORT_NET' (ожидается сеть вида 10.0.0.0/24, ^[0-9./]+\$)" >&2
-    exit 1
-fi
+# Проверяются используемые значения: явные EXPORT_DIR/EXPORT_NET или NFS_PATH/NFS_NET.
+rt_validate SSH_USER NODES EXPORT_DIR EXPORT_NET
 
 EXPORT_LINE="${EXPORT_DIR} ${EXPORT_NET}(rw,sync,no_subtree_check,no_root_squash)"
 

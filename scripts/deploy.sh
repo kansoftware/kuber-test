@@ -98,7 +98,7 @@ TOTAL_WORKERS=$((10#$TOTAL_WORKERS))
 # особых для sed (| & \ и перевода строки).
 rt_load_config
 rt_require LAUNCHER_HOST NFS_SERVER NFS_PATH
-rt_validate
+rt_validate LAUNCHER_HOST NFS_SERVER NFS_PATH
 JOB_APPEAR_TIMEOUT="${JOB_APPEAR_TIMEOUT:-180}"
 JOB_TIMEOUT="${JOB_TIMEOUT:-300}"
 WORKERS_TIMEOUT="${WORKERS_TIMEOUT:-300}"
@@ -146,17 +146,21 @@ shared_storage() {
 }
 
 say "Применение k8s/: PV с подстановкой NFS ${NFS_SERVER}:${NFS_PATH}, остальное как есть"
+# Шаблон проверяется до подстановки: ровно по одной строке 'server: __NFS_SERVER__'
+# и 'path: __NFS_PATH__' и никаких других плейсхолдеров __NFS_* вне комментариев (значения из
+# cluster.env, содержащие __NFS_, ложной ошибки не дают).
+if ! awk '$1 == "server:" && $2 == "__NFS_SERVER__" {s++} $1 == "path:" && $2 == "__NFS_PATH__" {p++}
+          !/^[[:space:]]*#/ && /__NFS_/ {n++} END {exit !(s == 1 && p == 1 && n == 2)}' \
+        "$K8S_DIR/10-shared-storage.yaml"; then
+    die "k8s/10-shared-storage.yaml: ожидаются ровно строки 'server: __NFS_SERVER__'
+  и 'path: __NFS_PATH__' и никаких других плейсхолдеров __NFS_* вне комментариев"
+fi
 storage=$(shared_storage)
 # Проверка, что подстановка сработала (точное сравнение полей, без regex).
 if ! awk -v srv="$NFS_SERVER" -v pth="$NFS_PATH" \
         '$1 == "server:" && $2 == srv {s = 1} $1 == "path:" && $2 == pth {p = 1}
          END {exit !(s && p)}' <<<"$storage"; then
-    die "не удалось подставить NFS_SERVER/NFS_PATH в k8s/10-shared-storage.yaml
-  (ожидались строки 'server: __NFS_SERVER__' и 'path: __NFS_PATH__')"
-fi
-if [[ "$storage" == *__NFS_* ]]; then
-    die "в k8s/10-shared-storage.yaml после подстановки остались плейсхолдеры __NFS_*
-  (ожидаются только __NFS_SERVER__ и __NFS_PATH__)"
+    die "не удалось подставить NFS_SERVER/NFS_PATH в k8s/10-shared-storage.yaml"
 fi
 # Сначала namespace: остальные манифесты ссылаются на него. PV/PVC — через
 # stdin с подстановкой, остальные файлы k8s/ — как есть.

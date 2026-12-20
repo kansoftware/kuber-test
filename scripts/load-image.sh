@@ -37,7 +37,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
 rt_load_config
 SSH_USER="${SSH_USER:-${SUDO_USER:-}}"
 rt_require SSH_USER NODES
-rt_validate
+rt_validate SSH_USER NODES
 
 IMAGE="${IMAGE:-rt-demo:1.0}"
 REMOTE_TAR="${REMOTE_TAR:-/tmp/rt-demo-image.tar}"
