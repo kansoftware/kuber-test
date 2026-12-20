@@ -1024,7 +1024,8 @@ class Launcher:
         как teardown перечислил объекты, и тот пережил бы teardown.
         Если поток не остановился вовремя — ConflictError, ничего не
         удаляется. После удаления фаза bootstrap — "torn-down" (ошибка
-        сброшена): шины больше нет, scale отвечает 409 до bootstrap.
+        сброшена): шины больше нет, и до bootstrap scale отвечает 409
+        на любой запрос, требующий создать worker'ов.
         Возвращает {"deleted": {kind: имена}}.
         """
         with self._boot_lock:
