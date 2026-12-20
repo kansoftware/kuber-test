@@ -11,7 +11,7 @@ epoch базы, launcher перезапущен (нумерация начала
 """
 
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -114,10 +114,22 @@ def _since(status: Status, base: Baseline) -> tuple[int, str | None]:
     return since, None
 
 
+def _check_types(types: Sequence[str]) -> None:
+    """Типы — последовательность строк, не одна строка.
+
+    Строка тоже Sequence[str]: ``"stopping,started"`` молча стала бы
+    набором символов, и ни одно событие не прошло бы фильтр.
+    """
+    if isinstance(types, str):
+        raise TypeError(
+            f"types: нужна последовательность типов, а не строка {types!r}"
+        )
+
+
 def select_new(
     status: Status | None,
     base: Baseline | None,
-    types: Iterable[str] = (),
+    types: Sequence[str] = (),
     worker: str = "",
     skip_pod: str = "",
 ) -> NewEvents:
@@ -126,7 +138,9 @@ def select_new(
     types — допустимые типы (пустые строки игнорируются), worker — имя
     worker'а, skip_pod — pod, события которого не считаются. Статус
     недоступен или базы нет — пустой результат без примечаний.
+    Строка вместо последовательности types — TypeError.
     """
+    _check_types(types)
     if status is None or base is None:
         return NewEvents([], None, None)
     since, restarted = _since(status, base)
@@ -176,14 +190,16 @@ def summary_line(shown: int, total: int) -> str:
 def render(
     status: Status | None,
     base: Baseline | None,
-    types: Iterable[str] = (),
+    types: Sequence[str] = (),
     worker: str = "",
     limit: int = DEFAULT_LIMIT,
 ) -> Rendered:
     """Режим show (events_since): limit новейших, по возрастанию seq.
 
     Примечания (перезапуск, вытеснение, статус недоступен) — в err.
+    Строка вместо последовательности types — TypeError.
     """
+    _check_types(types)
     if base is None:
         return Rendered([NO_BASE_TEXT], [])
     if status is None:

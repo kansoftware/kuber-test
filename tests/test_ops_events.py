@@ -191,6 +191,17 @@ class SelectNewTest(unittest.TestCase):
             [14, 13, 12, 11],
         )
 
+    def test_types_str_rejected(self) -> None:
+        """Строка вместо списка типов — TypeError, а не набор символов."""
+        s = status([ev(11, "stopping")])
+        with self.assertRaises(TypeError):
+            events.select_new(s, self.BASE, types="stopping,started")
+        with self.assertRaises(TypeError):
+            events.render(s, self.BASE, types="pong")
+        # Даже если база не получена — ошибка вызова видна сразу.
+        with self.assertRaises(TypeError):
+            events.select_new(None, None, types="pong")
+
     def test_none_base_or_status(self) -> None:
         """База не получена или статус недоступен — событий нет."""
         s = status([ev(11)])

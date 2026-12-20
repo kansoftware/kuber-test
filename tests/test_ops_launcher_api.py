@@ -7,11 +7,13 @@ UrllibTransport проверяется на loopback ThreadingHTTPServer (127.0.
 """
 
 import json
+import os
 import socket
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, ClassVar
+from unittest import mock
 
 import _path  # noqa: F401  # импорт ради побочного эффекта: sys.path
 import ops_fakes
@@ -85,15 +87,29 @@ class _Handler(BaseHTTPRequestHandler):
         self._handle()
 
 
+def _is_proxy_var(name: str) -> bool:
+    """Переменная окружения, влияющая на выбор прокси urllib."""
+    return name.lower().endswith("_proxy")
+
+
 class LoopbackTest(unittest.TestCase):
     """UrllibTransport и LauncherClient против настоящего HTTP-сервера."""
 
     server: ThreadingHTTPServer
     base: str
+    env_patch: Any
 
     @classmethod
     def setUpClass(cls) -> None:
-        """Запускает сервер на 127.0.0.1 в отдельном потоке."""
+        """Запускает сервер на 127.0.0.1 в отдельном потоке.
+
+        Переменные прокси окружения разработчика убираются, no_proxy=*:
+        urllib обращается к loopback-серверу напрямую.
+        """
+        env = {k: v for k, v in os.environ.items() if not _is_proxy_var(k)}
+        env.update(no_proxy="*", NO_PROXY="*")
+        cls.env_patch = mock.patch.dict(os.environ, env, clear=True)
+        cls.env_patch.start()
         cls.server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         cls.server.daemon_threads = True
         port = cls.server.server_address[1]
@@ -106,6 +122,7 @@ class LoopbackTest(unittest.TestCase):
         _Handler.release.set()
         cls.server.shutdown()
         cls.server.server_close()
+        cls.env_patch.stop()
 
     def setUp(self) -> None:
         """Очищает журнал запросов сервера."""
