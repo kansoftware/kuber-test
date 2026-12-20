@@ -922,7 +922,9 @@ rt_validate
   переопределяет. Затем вычисляет незаданные производные: `NFS_SERVER` и
   `LAUNCHER_HOST` ← `CONTROL_IP`, `NODE_IP` ← `WORKER1_IP`, `NODES` ←
   `"WORKER1_HOST WORKER2_HOST"`. `<repo>` — от `BASH_SOURCE` библиотеки
-  (`scripts/lib/../..`, без влияния `CDPATH`), а не от текущего каталога.
+  (`scripts/lib/../..`, без влияния `CDPATH`), а не от текущего каталога. Файл
+  `cluster.env` исполняется через `source` (в том числе под `sudo`, от root),
+  поэтому в нём должны быть только присваивания ключей `KEY=value`.
 - `rt_require VAR...` — для каждой пустой переменной печатает
   `ОШИБКА: не задано VAR (в <файл> нет VAR | файл <файл> не найден); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)`
   и завершает скрипт с `exit 1`.

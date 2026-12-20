@@ -4,7 +4,7 @@
 #   scripts/teardown.sh        — удалить всё в rt-system и сам namespace; PV остаётся
 #   scripts/teardown.sh --all  — то же плюс PV rt-shared-pv
 #
-# Данные в /srv/rt-shared на NFS-сервере сохраняются в любом случае
+# Данные в каталоге NFS_PATH из cluster.env на NFS-сервере сохраняются в любом случае
 # (у PV persistentVolumeReclaimPolicy: Retain).
 #
 # Порядок:
@@ -138,12 +138,12 @@ else
 fi
 
 if [ "$DELETE_PV" -eq 1 ]; then
-    say "Удаление PV rt-shared-pv (данные в /srv/rt-shared сохраняются)"
+    say "Удаление PV rt-shared-pv (данные в ${NFS_PATH:-NFS_PATH} сохраняются)"
     kubectl delete pv rt-shared-pv --ignore-not-found
 else
     echo
     echo "PV rt-shared-pv оставлен. Удалить: scripts/teardown.sh --all"
-    echo "  или: kubectl delete pv rt-shared-pv  (данные в /srv/rt-shared сохраняются)"
+    echo "  или: kubectl delete pv rt-shared-pv  (данные в ${NFS_PATH:-NFS_PATH} сохраняются)"
 fi
 
 say "Готово"
