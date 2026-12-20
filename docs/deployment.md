@@ -24,11 +24,15 @@ rt-demo в кластере Kubernetes на Astra Linux 1.8. Здесь опис
 
 ### 1.1. Кластер и узлы
 
-| Узел | Адрес | Роль | Что нужно на узле |
+Топология фиксированная: 1 control-plane + 2 worker. Имена и адреса узлов задаются
+в `cluster.env` (раздел [3.0](#30-конфигурация-стенда-clusterenv)), встроенных
+значений в скриптах нет. Таблица — **пример (значения `cluster.env.example`)**:
+
+| Узел (ключ cluster.env) | Адрес (пример) | Роль | Что нужно на узле |
 |------|-------|------|-------------------|
-| `astra-58550` | 192.168.122.60 | control-plane, NFS-сервер, сборка образа | docker, образ `astralinux:1.8`, `kubectl` с доступом к кластеру, sudo |
-| `astra-worker1` | 192.168.122.95 | worker | sudo, SSH-доступ с `astra-58550` |
-| `astra-worker2` | 192.168.122.238 | worker | sudo, SSH-доступ с `astra-58550` |
+| `CONTROL_HOST` = `astra-58550` | `CONTROL_IP` = 192.168.122.60 | control-plane, NFS-сервер, сборка образа | docker, образ `astralinux:1.8`, `kubectl` с доступом к кластеру, sudo |
+| `WORKER1_HOST` = `astra-worker1` | `WORKER1_IP` = 192.168.122.95 | worker | sudo, SSH-доступ с control-plane узла |
+| `WORKER2_HOST` = `astra-worker2` | `WORKER2_IP` = 192.168.122.238 | worker | sudo, SSH-доступ с control-plane узла |
 
 Манифесты не задают nodeSelector/affinity: поды размещает планировщик
 Kubernetes. Для демонстрации общей папки (`demo.sh`, шаг 8) нужны Running
@@ -37,7 +41,7 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
 | Компонент | Версия |
 |-----------|--------|
 | ОС узлов | Astra Linux 1.8 |
-| Kubernetes (kubeadm), API `https://192.168.122.60:6443` | v1.37 |
+| Kubernetes (kubeadm), API `https://<CONTROL_IP>:6443` | v1.37 |
 | Container runtime | containerd (образы в namespace `k8s.io`) |
 | Базовый образ | `astralinux:1.8` |
 | Python в образе | 3.11 (`python3` из репозитория Astra) |
@@ -51,9 +55,9 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
 
 - **root (sudo)** на всех трёх узлах: нужен для `scripts/setup-nfs.sh` и
   `scripts/load-image.sh`.
-- **SSH** с `astra-58550` на `astra-worker1` и `astra-worker2` по паролю или по
-  ключу. ssh выполняется от имени пользователя, вызвавшего `sudo` (его ключи и
-  `known_hosts`).
+- **SSH** с control-plane узла на `WORKER1_HOST` и `WORKER2_HOST` под пользователем
+  `SSH_USER` по паролю или по ключу. ssh выполняется от имени пользователя,
+  вызвавшего `sudo` (его ключи и `known_hosts`).
 - Пользователь, запускающий `build-image.sh`, должен входить в группу `docker`.
 - Пользователь, запускающий `deploy.sh`, `demo.sh` и `teardown.sh`, должен иметь
   настроенный `kubectl` (`~/.kube/config`). root для этих скриптов не нужен.
@@ -74,7 +78,7 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
 Фактически воркер занимает около 30–40 Mi. На 30 воркеров, Redis и лаунчер
 нужно примерно 1,5 Gi свободной памяти на узлах.
 
-Общая папка: NFS-экспорт `/srv/rt-shared` на `astra-58550`, PV ёмкостью 1Gi.
+Общая папка: NFS-экспорт `NFS_PATH` на `NFS_SERVER` (по умолчанию `CONTROL_IP`), PV ёмкостью 1Gi.
 
 ---
 
@@ -86,7 +90,7 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
 | 10001, 10002, 10003 | NodePort | Service `rt-worker-001..003` | TCP-ответ воркера `RT-SYSTEM-OK …` |
 | 8080 | containerPort | под лаунчера | Flask |
 | 6379 | ClusterIP | Service `redis-bus` | Redis-шина (только внутри кластера; NetworkPolicy — см. 2.2) |
-| 2049 | NFS | `astra-58550` | общая папка `/srv/rt-shared` |
+| 2049 | NFS | `NFS_SERVER` (control-plane) | общая папка `NFS_PATH` |
 
 Требования к сети:
 
@@ -95,10 +99,10 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
   `--service-node-port-range=10000-20000`). Со стандартным диапазоном
   30000–32767 создание Service завершится ошибкой.
 - Порты 10001–10003 и 10080 не должны быть заняты другими Service.
-- NodePort доступен на адресе **любого** узла (192.168.122.60, .95, .238).
-- Узлы должны видеть NFS-сервер 192.168.122.60 (другой сервер задаётся
-  переменными `NFS_SERVER`/`NFS_PATH` скрипта `deploy.sh`, см. 4.1). Экспорт
-  открыт для сети `192.168.122.0/24`.
+- NodePort доступен на адресе **любого** узла (`CONTROL_IP`, `WORKER1_IP`, `WORKER2_IP`).
+- Узлы должны видеть NFS-сервер `NFS_SERVER` (по умолчанию `CONTROL_IP`; задаётся в
+  `cluster.env` или переменной окружения, см. 3.0 и 4.1). Экспорт открыт для сети
+  `NFS_NET` (на примерном стенде `192.168.122.0/24`).
 - Диапазон NodePort кластера лаунчер знает из переменных `NODE_PORT_MIN` и
   `NODE_PORT_MAX` (по умолчанию 10000 и 20000, совпадают с
   `--service-node-port-range` этого кластера). При старте он проверяет, что
@@ -109,7 +113,7 @@ Kubernetes. Для демонстрации общей папки (`demo.sh`, ш
 ### 2.1. Браузер и порт 10080 (`ERR_UNSAFE_PORT`)
 
 Порт 10080 входит в список «небезопасных» портов Chrome, Edge и Firefox. Браузер
-откажется открыть `http://192.168.122.60:10080/` с ошибкой `ERR_UNSAFE_PORT`
+откажется открыть `http://<LAUNCHER_HOST>:10080/` с ошибкой `ERR_UNSAFE_PORT`
 («This address is restricted»). `curl`, API, `deploy.sh`, `demo.sh` и
 `teardown.sh` работают напрямую. Обходные пути для браузера:
 
@@ -147,8 +151,75 @@ CNI с поддержкой NetworkPolicy (Calico, Cilium, Canal и т. п.). П
 
 ## 3. Подготовка
 
-Все команды выполняются из корня репозитория на `astra-58550`. Порядок:
-сборка образа → NFS → загрузка образа на узлы. Шаги 3.2 и 3.3 независимы.
+Все команды выполняются из корня репозитория на control-plane узле (`CONTROL_HOST`).
+Порядок: конфигурация стенда (`cluster.env`) → сборка образа → NFS → загрузка образа
+на узлы. Шаги 3.2 и 3.3 независимы.
+
+### 3.0. Конфигурация стенда: `cluster.env`
+
+Первый шаг — создать `cluster.env` в корне репозитория и вписать адреса своего стенда:
+
+```bash
+cp cluster.env.example cluster.env
+$EDITOR cluster.env
+```
+
+`cluster.env` не хранится в git (`.gitignore`). Скрипты подключают
+`scripts/lib/config.sh`, который читает файл через `source`. Встроенных значений по
+умолчанию для хостов и IP нет.
+
+Ключи (значения — пример из `cluster.env.example`):
+
+| Ключ | Пример | Назначение |
+|------|--------|------------|
+| `CONTROL_HOST` | `astra-58550` | имя control-plane узла |
+| `CONTROL_IP` | `192.168.122.60` | IP control-plane узла |
+| `WORKER1_HOST`, `WORKER1_IP` | `astra-worker1`, `192.168.122.95` | первый worker |
+| `WORKER2_HOST`, `WORKER2_IP` | `astra-worker2`, `192.168.122.238` | второй worker |
+| `SSH_USER` | `kan` | пользователь ssh/scp на worker'ы |
+| `NFS_PATH` | `/srv/rt-shared` | экспортируемый каталог NFS |
+| `NFS_NET` | `192.168.122.0/24` | сеть клиентов NFS |
+
+Производные (вычисляются, если не заданы явно в файле или окружении):
+
+| Переменная | Выводится из | Кто использует |
+|------------|--------------|----------------|
+| `NFS_SERVER` | `CONTROL_IP` | `deploy.sh` (PV `rt-shared-pv`) |
+| `LAUNCHER_HOST` | `CONTROL_IP` | `deploy.sh`, `demo.sh`, `teardown.sh` |
+| `NODE_IP` | `WORKER1_IP` | `demo.sh` (`nc` на NodePort 10001..10003) |
+| `NODES` | `"WORKER1_HOST WORKER2_HOST"` | `setup-nfs.sh`, `load-image.sh` (удалённые узлы) |
+
+Какие значения обязательны:
+
+| Скрипт | Требует |
+|--------|---------|
+| `deploy.sh` | `LAUNCHER_HOST`, `NFS_SERVER`, `NFS_PATH` |
+| `demo.sh` | `LAUNCHER_HOST`, `NODE_IP` |
+| `teardown.sh` | `LAUNCHER_HOST` (`--help` работает без `cluster.env`) |
+| `setup-nfs.sh` | `SSH_USER`, `NODES`, `EXPORT_DIR` (иначе `NFS_PATH`), `EXPORT_NET` (иначе `NFS_NET`) |
+| `load-image.sh` | `SSH_USER`, `NODES` |
+
+Правила:
+
+- **Приоритет:** непустая переменная окружения > `cluster.env`. Пустая переменная
+  окружения файл не переопределяет. Пример: `NODE_IP=<WORKER2_IP> scripts/demo.sh`.
+- **Путь к файлу:** `${RT_CONFIG:-<repo>/cluster.env}`; `<repo>` вычисляется от
+  расположения скрипта, текущий каталог не важен.
+- **Значение не задано** — скрипт завершается с кодом 1 до обращения к кластеру
+  или узлам и выводит, например:
+  `ОШИБКА: не задано LAUNCHER_HOST (файл …/cluster.env не найден); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)`.
+- **Формат** непустых значений проверяется: хосты и IP (`CONTROL_*`, `WORKER*`,
+  `NFS_SERVER`, `LAUNCHER_HOST`, `NODE_IP`, каждый узел из `NODES`) —
+  `^[A-Za-z0-9.:-]+$`; `NFS_PATH` — `^/[A-Za-z0-9._/-]*$`; `NFS_NET` — `^[0-9./]+$`;
+  `SSH_USER` — `^[a-z_][a-z0-9_-]*$`. Ошибка формата — `exit 1`.
+- **sudo:** `setup-nfs.sh` и `load-image.sh` запускаются через `sudo` и читают
+  `cluster.env` сами. Обычный `sudo` не передаёт `RT_CONFIG` из окружения
+  пользователя, поэтому читается `<repo>/cluster.env`. Другой файл:
+  `sudo RT_CONFIG=/путь/cluster.env scripts/setup-nfs.sh` или `sudo -E` при
+  экспортированном `RT_CONFIG`. Если `SSH_USER` не задан ни в файле, ни в окружении,
+  эти скрипты берут `$SUDO_USER`.
+- Узел из `NODES`, совпадающий с текущей машиной (`hostname -s`, `hostname`,
+  `CONTROL_HOST` или `CONTROL_IP`), обрабатывается локально, без ssh.
 
 ### 3.1. Сборка образа: `scripts/build-image.sh`
 
@@ -187,9 +258,9 @@ sudo scripts/setup-nfs.sh
 Скрипт требует root (иначе выходит с ошибкой). Шаги:
 
 1. На локальном узле: `apt-get update`, `apt-get install -y nfs-kernel-server nfs-common`.
-2. Создаёт `/srv/rt-shared` с правами `0777`.
+2. Создаёт `EXPORT_DIR` с правами `0777`.
 3. Проверяет `/etc/exports`:
-   - строка `/srv/rt-shared 192.168.122.0/24(rw,sync,no_subtree_check,no_root_squash)`
+   - строка `<EXPORT_DIR> <EXPORT_NET>(rw,sync,no_subtree_check,no_root_squash)`
      уже есть — ничего не меняет;
    - каталог уже экспортируется **с другими параметрами** — выводит текущую и
      ожидаемую строку и завершается с ошибкой. Исправьте `/etc/exports` вручную
@@ -203,26 +274,26 @@ sudo scripts/setup-nfs.sh
 
 **Запросы при выполнении:**
 
-- пароль sudo на `astra-58550` при запуске `sudo`;
+- пароль sudo на control-plane узле при запуске `sudo`;
 - для каждого удалённого узла: **пароль SSH** (если нет ключей; одно
   мастер-соединение ControlMaster на узел, поэтому обычно пароль запрашивается
   один раз) и **пароль sudo на узле**.
 
 Переменные:
 
-| Переменная | По умолчанию | Назначение |
+| Переменная | Источник (ключ cluster.env) | Назначение |
 |------------|--------------|------------|
-| `EXPORT_DIR` | `/srv/rt-shared` | экспортируемый каталог |
-| `EXPORT_NET` | `192.168.122.0/24` | сеть клиентов NFS |
-| `NODES` | `astra-worker1 astra-worker2` | удалённые узлы для `nfs-common` |
-| `SSH_USER` | `$SUDO_USER`, иначе `kan` | пользователь ssh |
+| `EXPORT_DIR` | `NFS_PATH` | экспортируемый каталог (абсолютный путь `^/[A-Za-z0-9._/-]*$`) |
+| `EXPORT_NET` | `NFS_NET` | сеть клиентов NFS (`^[0-9./]+$`) |
+| `NODES` | `NODES`, иначе `"WORKER1_HOST WORKER2_HOST"` | удалённые узлы для `nfs-common` |
+| `SSH_USER` | `SSH_USER`, иначе `$SUDO_USER` | пользователь ssh |
 
-Пример: `sudo NODES="astra-worker1" SSH_USER=kan scripts/setup-nfs.sh`.
+Пример: `sudo NODES="<WORKER1_HOST>" scripts/setup-nfs.sh`.
 Повторный запуск безопасен.
 
-`EXPORT_DIR` меняет только экспорт. Чтобы PV указывал на тот же каталог,
-передайте его в `deploy.sh`: `NFS_PATH=<EXPORT_DIR> scripts/deploy.sh` (если
-NFS-сервер не `192.168.122.60`, добавьте и `NFS_SERVER=<IP>`). Файл
+`EXPORT_DIR` меняет только экспорт. Чтобы PV указывал на тот же каталог, меняйте
+`NFS_PATH` в `cluster.env` (его читают и `setup-nfs.sh`, и `deploy.sh`) или передайте
+его в `deploy.sh`: `NFS_PATH=<EXPORT_DIR> scripts/deploy.sh`. Файл
 `k8s/10-shared-storage.yaml` не редактируйте: `deploy.sh` подставляет
 `NFS_SERVER`/`NFS_PATH` при применении, а сам файл не меняет (см.
 [4.1](#41-scriptsdeploysh)).
@@ -243,7 +314,7 @@ sudo scripts/load-image.sh
 Все вызовы `ctr` идут с явным сокетом `--address $CONTAINERD_ADDRESS`
 (по умолчанию `/run/containerd/containerd.sock` — его использует kubelet на всех
 узлах кластера). Без него `ctr` из пакета k3s (установлен, например, на
-astra-worker1) ищет `/run/k3s/containerd/containerd.sock` и падает с ошибкой
+`astra-worker1` примерного стенда) ищет `/run/k3s/containerd/containerd.sock` и падает с ошибкой
 `cannot access socket /run/k3s/containerd/containerd.sock`.
 
 1. Локальный узел: проверяет, что сокет существует, затем
@@ -269,8 +340,8 @@ astra-worker1) ищет `/run/k3s/containerd/containerd.sock` и падает с
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
 | `IMAGE` | `rt-demo:1.0` | образ docker |
-| `NODES` | `astra-worker1 astra-worker2` | удалённые узлы |
-| `SSH_USER` | `$SUDO_USER`, иначе `kan` | пользователь ssh/scp |
+| `NODES` | ключ `NODES`, иначе `"WORKER1_HOST WORKER2_HOST"` из `cluster.env` | удалённые узлы |
+| `SSH_USER` | ключ `SSH_USER` из `cluster.env`, иначе `$SUDO_USER` | пользователь ssh/scp |
 | `REMOTE_TAR` | `/tmp/rt-demo-image.tar` | временный файл на удалённом узле |
 | `CONTAINERD_ADDRESS` | `/run/containerd/containerd.sock` | сокет containerd kubelet'а (на всех узлах одинаковый) |
 
@@ -302,8 +373,10 @@ scripts/deploy.sh
    `k8s/10-shared-storage.yaml` с подстановкой `NFS_SERVER`/`NFS_PATH` (через
    `sed` в `kubectl apply -f -`; сам файл не меняется), затем остальные файлы
    `k8s/*.yaml` (`20-rbac`, `30-launcher`, `40-networkpolicy`). Если подставить
-   значения не удалось (в файле нет строк `server: 192.168.122.60` и
-   `path: /srv/rt-shared`), скрипт завершается с ошибкой.
+   значения не удалось (в файле нет строк `server: __NFS_SERVER__` и
+   `path: __NFS_PATH__`) или после подстановки остались плейсхолдеры `__NFS_*`,
+   скрипт завершается с ошибкой. Применять `k8s/10-shared-storage.yaml` (и
+   `kubectl apply -f k8s/`) вручную нельзя: в файле плейсхолдеры, а не адрес NFS.
 5. **Ожидание лаунчера:** `kubectl -n rt-system rollout status deploy/rt-launcher --timeout=180s`.
 6. **Ожидание появления Job `bus-initializer`** (до `JOB_APPEAR_TIMEOUT` с).
    Если за `BOOTSTRAP_GRACE` с (по умолчанию 20) Job не появился, скрипт один
@@ -328,16 +401,16 @@ scripts/deploy.sh
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
 | `TOTAL_WORKERS` | значение env `TOTAL_WORKERS` контейнера `launcher` из `k8s/30-launcher.yaml` (YAML разбирается `python3` + PyYAML, порядок ключей не важен), иначе 30 | сколько Deployment'ов воркеров ждать; целое 0..200, иначе ошибка до любых действий |
-| `LAUNCHER_HOST` | `192.168.122.60` | узел для вызова API и ссылки на дашборд |
-| `NFS_SERVER` | `192.168.122.60` | NFS-сервер PV `rt-shared-pv` (IP или имя узла) |
-| `NFS_PATH` | `/srv/rt-shared` | экспортируемый каталог (абсолютный путь из `[A-Za-z0-9._/-]`) |
+| `LAUNCHER_HOST` | ключ `LAUNCHER_HOST`, иначе `CONTROL_IP` из `cluster.env` | узел для вызова API и ссылки на дашборд |
+| `NFS_SERVER` | ключ `NFS_SERVER`, иначе `CONTROL_IP` из `cluster.env` | NFS-сервер PV `rt-shared-pv` (IP или имя узла) |
+| `NFS_PATH` | ключ `NFS_PATH` из `cluster.env` | экспортируемый каталог (абсолютный путь из `[A-Za-z0-9._/-]`) |
 | `JOB_APPEAR_TIMEOUT` | 180 | ожидание появления Job, с |
 | `JOB_TIMEOUT` | 300 | ожидание завершения Job, с |
 | `WORKERS_TIMEOUT` | 300 | ожидание создания воркеров, с |
 | `BOOTSTRAP_GRACE` | 20 | через сколько секунд без Job вызвать `POST /api/bootstrap` |
 
-`NFS_SERVER` и `NFS_PATH` нужны, если NFS-экспорт находится не на
-`192.168.122.60:/srv/rt-shared` (например, `NFS_SERVER=10.0.0.5
+Обычно `NFS_SERVER` и `NFS_PATH` берутся из `cluster.env`; переменной окружения их
+можно переопределить на один запуск (например, `NFS_SERVER=10.0.0.5
 NFS_PATH=/export/rt scripts/deploy.sh`). `spec.nfs` у существующего PV менять
 нельзя (Kubernetes отклонит `apply`), поэтому для смены сервера сначала
 выполните `scripts/teardown.sh --all`. `scripts/setup-nfs.sh` настраивает
@@ -350,7 +423,7 @@ NFS_PATH=/export/rt scripts/deploy.sh`). `spec.nfs` у существующег�
 | Файл | Объекты |
 |------|---------|
 | `k8s/00-namespace.yaml` | Namespace `rt-system` |
-| `k8s/10-shared-storage.yaml` | PV `rt-shared-pv` (кластерный, NFS `192.168.122.60:/srv/rt-shared` либо `NFS_SERVER:NFS_PATH`, RWX, `Retain`, `mountOptions: hard, nfsvers=4`), PVC `rt-shared` |
+| `k8s/10-shared-storage.yaml` | PV `rt-shared-pv` (кластерный, NFS `NFS_SERVER:NFS_PATH` — в файле плейсхолдеры `__NFS_SERVER__`/`__NFS_PATH__`, применяется только через `deploy.sh`, RWX, `Retain`, `mountOptions: hard, nfsvers=4`), PVC `rt-shared` |
 | `k8s/20-rbac.yaml` | ServiceAccount, Role и RoleBinding `rt-launcher` (только нужные глаголы, см. [developer.md, раздел 6](developer.md#6-rbac)) |
 | `k8s/30-launcher.yaml` | Deployment `rt-launcher` (1 реплика, `strategy: Recreate`, `allowPrivilegeEscalation: false`), Service `rt-launcher` (NodePort 10080) |
 | `k8s/40-networkpolicy.yaml` | NetworkPolicy `redis-bus-ingress` (см. 2.2) |
@@ -396,14 +469,14 @@ heartbeat (не больше 5 с) `rt:workers` пуст и `workers_alive` на
 |---|----------|---------|---------------------|
 | 1 | Unit-тесты на хосте | `python3 -m unittest discover -s tests` | `OK` в конце вывода (тесты не требуют кластера; HTTP-тесты без flask пропускаются — полностью они выполняются в образе, см. [developer.md, раздел 9](developer.md#9-тестирование)) |
 | 2 | Поды | `kubectl -n rt-system get pods -o wide` | `redis-bus-…` Running, `bus-initializer-…` Completed, 30 `rt-worker-…` Running минимум на двух узлах, `rt-launcher-…` Running |
-| 3 | Bootstrap | `curl -s http://192.168.122.60:10080/api/status \| python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["bootstrap"]["phase"], len(s["worker_deployments"]), len(s["workers_alive"]), s["bus"])'` | `done 30 30 ok` |
-| 4 | TCP-ответ воркера | `echo \| nc 192.168.122.95 10001` (также 10002, 10003) | `RT-SYSTEM-OK: Hello from rt-worker-001 pod=… node=… bus=ok shared_files=N` |
+| 3 | Bootstrap | `curl -s http://<LAUNCHER_HOST>:10080/api/status \| python3 -c 'import json,sys; s=json.load(sys.stdin); print(s["bootstrap"]["phase"], len(s["worker_deployments"]), len(s["workers_alive"]), s["bus"])'` | `done 30 30 ok` |
+| 4 | TCP-ответ воркера | `echo \| nc <NODE_IP> 10001` (также 10002, 10003) | `RT-SYSTEM-OK: Hello from rt-worker-001 pod=… node=… bus=ok shared_files=N` |
 | 5 | Регистрация на шине | `kubectl -n rt-system exec deploy/redis-bus -- redis-cli SCARD rt:workers` | `30` |
 | 6 | Общая папка | `kubectl -n rt-system exec <pod-A> -- ls /shared/workers` и то же для пода на другом узле | одинаковое содержимое: `rt-worker-NNN.log` (и `.touch` после broadcast touch) |
-| 7 | Самовосстановление | `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/pods/<pod>/delete` | на дашборде или в `/api/status` → `events`: `stopping`, через несколько секунд новый под и событие `started` |
-| 8 | Масштабирование | `curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":10}' http://192.168.122.60:10080/api/workers`, затем `{"count":30}` | 10 Deployment'ов `rt-worker-*`, затем снова 30 |
+| 7 | Самовосстановление | `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/pods/<pod>/delete` | на дашборде или в `/api/status` → `events`: `stopping`, через несколько секунд новый под и событие `started` |
+| 8 | Масштабирование | `curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":10}' http://<LAUNCHER_HOST>:10080/api/workers`, затем `{"count":30}` | 10 Deployment'ов `rt-worker-*`, затем снова 30 |
 | 9 | Перезапуск лаунчера | `kubectl -n rt-system delete pod -l app=rt-launcher` | новый под лаунчера проходит bootstrap до `done`, ресурсы не дублируются (по-прежнему 1 `redis-bus`, 30 воркеров) |
-| 10 | Удаление | `scripts/teardown.sh` | `kubectl get ns rt-system` → `NotFound`; PV `rt-shared-pv` остаётся (удаляется `--all`), данные в `/srv/rt-shared` сохраняются |
+| 10 | Удаление | `scripts/teardown.sh` | `kubectl get ns rt-system` → `NotFound`; PV `rt-shared-pv` остаётся (удаляется `--all`), данные в `NFS_PATH` на NFS-сервере сохраняются |
 
 Пункты 2–8 и 10 по шагам выполняет `scripts/demo.sh` (интерактивно) или
 `DEMO_AUTO=1 scripts/demo.sh` (без пауз). Масштабирование в `demo.sh` идёт от
@@ -488,8 +561,8 @@ Ready, шина недоступна, Deployment'ов воркеров не `tot
 
 | Переменная | По умолчанию | Назначение |
 |------------|--------------|------------|
-| `LAUNCHER_HOST` | `192.168.122.60` | узел с NodePort 10080 лаунчера |
-| `NODE_IP` | `192.168.122.95` | узел для `nc` на NodePort 10001..10003 |
+| `LAUNCHER_HOST` | ключ `LAUNCHER_HOST`, иначе `CONTROL_IP` из `cluster.env` | узел с NodePort 10080 лаунчера |
+| `NODE_IP` | ключ `NODE_IP`, иначе `WORKER1_IP` из `cluster.env` | узел для `nc` на NodePort 10001..10003 |
 | `DEMO_AUTO` | `0` | `1` — без пауз; bootstrap в preflight и teardown без подтверждения |
 | `DEMO_TEARDOWN` | `1` | `0` — пропустить teardown на шаге 9 |
 | `READY_TIMEOUT` | `300` | ожидание готовности в preflight (heartbeat без bootstrap или после bootstrap), секунд |
@@ -611,7 +684,7 @@ kubectl apply -f k8s/30-launcher.yaml          # шаблон изменился
 
 - **Уменьшение `TOTAL_WORKERS`** не удаляет лишних воркеров: bootstrap только
   создаёт недостающих. Выполните также
-  `curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":15}' http://192.168.122.60:10080/api/workers`.
+  `curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' -d '{"count":15}' http://<LAUNCHER_HOST>:10080/api/workers`.
 - **Изменение параметров, попадающих в манифест воркера** (`IMAGE`,
   `REDIS_HOST`, `REDIS_PORT`, `SHARED_DIR`, `PVC_NAME`, `BASE_PORT`,
   `PORT_WORKERS`) приводит к тому, что replace Deployment'ов меняет шаблон
@@ -663,21 +736,21 @@ scripts/teardown.sh --all       # то же плюс PV rt-shared-pv
 6. С `--all`: `kubectl delete pv rt-shared-pv`. Без `--all` выводится
    подсказка, как удалить PV.
 
-Переменные: `LAUNCHER_HOST` (по умолчанию 192.168.122.60), `WAIT_TIMEOUT` (с,
+Переменные: `LAUNCHER_HOST` (ключ `LAUNCHER_HOST`, иначе `CONTROL_IP` из `cluster.env`), `WAIT_TIMEOUT` (с,
 по умолчанию 180), `TEARDOWN_RETRIES` (попыток `POST /api/teardown` при `409`,
 по умолчанию 3), `LOG_DIR` (каталог для логов лаунчера, по умолчанию `/tmp`).
 
 **Данные.** У PV задано `persistentVolumeReclaimPolicy: Retain`, поэтому файлы
-в `/srv/rt-shared` на `astra-58550` (`events.log`, `workers/*.log`,
+в `NFS_PATH` на NFS-сервере (`events.log`, `workers/*.log`,
 `workers/*.touch`, `demo-note.txt`) сохраняются в любом случае. Удаляются они
-только вручную: `sudo rm -rf /srv/rt-shared/*`.
+только вручную: `sudo rm -rf <NFS_PATH>/*`.
 
 `events.log`, записанный версиями без блокировки записей, может содержать
 NUL-байты и обрывки строк: поды с разных узлов писали в него одновременно, а
 `O_APPEND` на NFS не атомарен. Сейчас каждая строка пишется под `fcntl.lockf`
 (см. [developer.md, 3.2](developer.md#32-commonpy)). Старый файл
 `bus-initializer` не чистит, а только дописывает, поэтому при необходимости
-очистите его вручную: `sudo truncate -s0 /srv/rt-shared/events.log`.
+очистите его вручную: `sudo truncate -s0 <NFS_PATH>/events.log`.
 
 После `teardown.sh` без `--all` PV остаётся в состоянии `Released`. Следующий
 `deploy.sh` сам снимет старую привязку (`claimRef`).
@@ -688,7 +761,7 @@ NUL-байты и обрывки строк: поды с разных узлов
 строка в `/etc/exports` также остаются.
 
 Удаление только объектов демо без удаления лаунчера: кнопка «Удалить всё» на
-дашборде или `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown`. После
+дашборде или `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/teardown`. После
 этого `bootstrap.phase` = `torn-down`, а `POST /api/workers`, которому
 пришлось бы создавать воркеров, отвечает `409` «шина не развёрнута,
 выполните POST /api/bootstrap»: воркеры без шины не создаются. Уменьшение
@@ -706,7 +779,7 @@ kubectl -n rt-system logs deploy/rt-launcher            # bootstrap, ошибк�
 kubectl -n rt-system logs job/bus-initializer
 kubectl -n rt-system logs deploy/rt-worker-001
 kubectl -n rt-system describe pod <pod>
-curl -s http://192.168.122.60:10080/api/status | python3 -m json.tool | less
+curl -s http://<LAUNCHER_HOST>:10080/api/status | python3 -m json.tool | less
 kubectl -n rt-system exec deploy/redis-bus -- redis-cli SMEMBERS rt:workers
 kubectl -n rt-system exec deploy/redis-bus -- redis-cli SUBSCRIBE rt:events   # Ctrl+C — выход
 ```
@@ -720,10 +793,10 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli SUBSCRIBE rt:events   # 
 | Ошибка создания Service: `provided port is already allocated` | NodePort занят другим Service. Найдите его: `kubectl get svc -A \| grep -E '1000[1-3]\|10080'` |
 | Поды в `ErrImageNeverPull` | Образа `rt-demo:1.0` нет в containerd на узле. Выполните `sudo scripts/load-image.sh`. Проверка на узле: `sudo ctr --address /run/containerd/containerd.sock -n k8s.io images ls \| grep rt-demo` |
 | `load-image.sh`: `cannot access socket /run/k3s/containerd/containerd.sock` | На узле `ctr` из пакета k3s ищет чужой сокет. Скрипт передаёт `--address $CONTAINERD_ADDRESS` (по умолчанию `/run/containerd/containerd.sock`); если kubelet использует другой сокет — задайте его: `sudo CONTAINERD_ADDRESS=… scripts/load-image.sh` |
-| Поды висят в `ContainerCreating`, в `describe pod` ошибка `mount failed` / `bad option` / `wrong fs type` | На узле нет `nfs-common` или NFS-сервер не работает. Запустите `sudo scripts/setup-nfs.sh` и проверьте с узла `showmount -e 192.168.122.60` |
+| Поды висят в `ContainerCreating`, в `describe pod` ошибка `mount failed` / `bad option` / `wrong fs type` | На узле нет `nfs-common` или NFS-сервер не работает. Запустите `sudo scripts/setup-nfs.sh` и проверьте с узла `showmount -e <NFS_SERVER>` |
 | PVC `rt-shared` в `Pending` | PV не создан или остался в `Released`. Проверьте `kubectl get pv rt-shared-pv`. `deploy.sh` снимает `claimRef` автоматически, вручную: `kubectl patch pv rt-shared-pv --type=merge -p '{"spec":{"claimRef":null}}'` |
 | Поды в `Pending` с `Insufficient memory` или `OOMKilled` | Не хватает памяти. Нужны оба шага: 1) уменьшите `TOTAL_WORKERS` в `k8s/30-launcher.yaml` (например, до 15) и выполните `kubectl apply -f k8s/30-launcher.yaml`, иначе после перезапуска лаунчера bootstrap снова создаст 30; 2) выполните `POST /api/workers {"count":15}`: bootstrap не удаляет лишних воркеров, их удаляет только этот вызов |
-| `deploy.sh` долго ждёт Job `bus-initializer` | Обычно redis-bus не стал готов из-за образа или памяти. Смотрите `kubectl -n rt-system logs deploy/rt-launcher` и `kubectl -n rt-system get pods`. Если объекты удалялись через API, выполните `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/bootstrap` |
+| `deploy.sh` долго ждёт Job `bus-initializer` | Обычно redis-bus не стал готов из-за образа или памяти. Смотрите `kubectl -n rt-system logs deploy/rt-launcher` и `kubectl -n rt-system get pods`. Если объекты удалялись через API, выполните `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/bootstrap` |
 | Job `bus-initializer` `Failed` | `kubectl -n rt-system logs job/bus-initializer`. Обычно это `redis не ответил на PING за 120 с` (выход 1, Job перезапускает под до `backoffLimit: 6`) или ошибка записи в `/shared` |
 | `/api/status`: `bootstrap.phase = error` | Текст ошибки находится в `bootstrap.error` и на дашборде. Устраните причину и выполните `POST /api/bootstrap` (кнопка «Развернуть») |
 | Лаунчер в `CrashLoopBackOff` | Смотрите `kubectl -n rt-system logs deploy/rt-launcher --previous`. Проверьте RBAC (`k8s/20-rbac.yaml`) и env-переменные: некорректное значение или нарушение ограничений (раздел 7, например `TOTAL_WORKERS` > 200 или порты воркеров вне `NODE_PORT_MIN…NODE_PORT_MAX`) даёт `ValueError` с именем переменной при старте |
@@ -731,15 +804,15 @@ kubectl -n rt-system exec deploy/redis-bus -- redis-cli SUBSCRIBE rt:events   # 
 | `nc` не отвечает | `kubectl -n rt-system get svc`: должны быть `rt-worker-001..003` с NodePort 10001–10003. Проверьте, что под воркера Running |
 | Ответ `nc` содержит `bus=down` | Воркер не достучался до Redis. Проверьте `kubectl -n rt-system get pods -l app=redis-bus`. Воркер переподключается сам |
 | На дашборде «Шина: недоступна: …» | Смотрите `kubectl -n rt-system get pods -l app=redis-bus`. Воркеры и лаунчер переподключаются к шине автоматически |
-| Шина `down` (на дашборде «недоступна»), живых по heartbeat 0, `bootstrap.phase` = `torn-down` (или `kubectl -n rt-system get deploy redis-bus` → `NotFound`) | Шину удалил teardown (`POST /api/teardown`, кнопка «Удалить всё»). Выполните `curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/bootstrap` (кнопка «Развернуть»). `demo.sh` в preflight предлагает это сам |
+| Шина `down` (на дашборде «недоступна»), живых по heartbeat 0, `bootstrap.phase` = `torn-down` (или `kubectl -n rt-system get deploy redis-bus` → `NotFound`) | Шину удалил teardown (`POST /api/teardown`, кнопка «Удалить всё»). Выполните `curl -X POST -H 'X-RT-Demo: 1' http://<LAUNCHER_HOST>:10080/api/bootstrap` (кнопка «Развернуть»). `demo.sh` в preflight предлагает это сам |
 | `POST /api/workers` → `409` «шина не развёрнута, выполните POST /api/bootstrap» | Нет Deployment `redis-bus`, а запрос создал бы воркеров: без шины они не создаются (ничего не создаётся и не удаляется). Уменьшение без шины разрешено. Выполните `POST /api/bootstrap` |
 | `POST /api/bus/broadcast` → 503 «шина недоступна: … Если шина не развёрнута, выполните POST /api/bootstrap» | Шина недоступна. Причины те же, что в двух предыдущих строках |
 | `demo.sh` завершился с кодом 1 | Были проваленные проверки (`✗`) или preflight не дождался готовности. Список `✗` — в конце вывода после `Проверок: N, ошибок: M` |
 | Логи лаунчера нужны после teardown | `teardown.sh` сохранил их в `${LOG_DIR:-/tmp}/rt-launcher-<время UTC>.log` (и `…-previous.log`) |
-| В `/srv/rt-shared/events.log` NUL-байты, пропавшие строки | Файл записан версией без блокировки записей. Очистите: `sudo truncate -s0 /srv/rt-shared/events.log` (раздел [8](#8-удаление)) |
+| В `<NFS_PATH>/events.log` NUL-байты, пропавшие строки | Файл записан версией без блокировки записей. Очистите: `sudo truncate -s0 <NFS_PATH>/events.log` (раздел [8](#8-удаление)) |
 | Изменяющий запрос (`curl -X POST …`) → `403` «изменяющий запрос требует заголовок X-RT-Demo: 1» | Добавьте `-H 'X-RT-Demo: 1'` (раздел [10](#10-безопасность)) |
 | `POST /api/teardown` → `409` «bootstrap ещё выполняется» | Bootstrap не остановился за 60 с (например, завис вызов Kubernetes API). Повторите teardown; `teardown.sh` повторяет сам |
-| На дашборде «Общая папка недоступна: NFS не отвечает…» | Фоновый поток лаунчера не смог прочитать `/shared` больше 10 с (в `/api/status` → `shared.available = false`, причина в `shared.unavailable`); показан последний известный список. Проверьте NFS-сервер (`showmount -e 192.168.122.60`) и `kubectl -n rt-system describe pod -l app=rt-launcher`. Дашборд и API при этом работают |
+| На дашборде «Общая папка недоступна: NFS не отвечает…» | Фоновый поток лаунчера не смог прочитать `/shared` больше 10 с (в `/api/status` → `shared.available = false`, причина в `shared.unavailable`); показан последний известный список. Проверьте NFS-сервер (`showmount -e <NFS_SERVER>`) и `kubectl -n rt-system describe pod -l app=rt-launcher`. Дашборд и API при этом работают |
 | API вернул `500 {"error": …}` | Непредвиденная ошибка в лаунчере; трассировка в `kubectl -n rt-system logs deploy/rt-launcher` |
 | Число живых воркеров на дашборде меньше числа подов | Heartbeat (`rt:hb:<name>`, TTL 15 с) не обновляется. Смотрите `kubectl -n rt-system logs deploy/rt-worker-NNN` |
 | Узел упал, поды воркеров долго не переезжают | Воркеры терпят taint'ы `not-ready`/`unreachable` 10 с, затем вытесняются. Если поды не переехали, проверьте `kubectl get nodes` и свободную память на оставшихся узлах |

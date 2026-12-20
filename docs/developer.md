@@ -57,7 +57,7 @@ flowchart TB
         PVC[("PVC rt-shared → /shared")]
     end
     API[("kube-apiserver")]
-    PV[("PV rt-shared-pv<br/>NFS 192.168.122.60:/srv/rt-shared")]
+    PV[("PV rt-shared-pv<br/>NFS NFS_SERVER:NFS_PATH")]
 
     K8 -- "REST (ServiceAccount rt-launcher)" --> API
     API -. "создаёт поды" .-> R & J & W
@@ -137,9 +137,12 @@ sequenceDiagram
 │   ├── launcher.py         оркестратор: K8sOps, Launcher, Flask API
 │   └── dashboard.py        HTML-дашборд (чистая функция status → html)
 ├── tests/                  unittest: fakes.py, _path.py, test_*.py;
-│                           scripts/test_demo_stub.sh — stub-прогон demo.sh/teardown.sh
-├── k8s/                    манифесты, применяемые вручную (00–40)
+│                           scripts/test_demo_stub.sh — stub-прогон demo.sh/teardown.sh;
+│                           scripts/test_config_sh.sh — проверка scripts/lib/config.sh
+├── k8s/                    манифесты, применяемые через scripts/deploy.sh (00–40)
 ├── scripts/                build-image, setup-nfs, load-image, deploy, demo, teardown
+│   └── lib/config.sh       загрузка cluster.env (подключается через source)
+├── cluster.env.example     образец cluster.env: узлы, IP, SSH_USER, NFS (cluster.env — в .gitignore)
 ├── docs/                   deployment.md, developer.md
 ├── legacy/                 прежние launcher_sim.py и redis-test.yaml (не используются)
 ├── Dockerfile              образ rt-demo:1.0 (FROM astralinux:1.8)
@@ -636,9 +639,9 @@ Flask на `0.0.0.0:8080` в поде (встроенный сервер werkzeu
 
 ```bash
 curl -X POST -H 'X-RT-Demo: 1' -H 'Content-Type: application/json' \
-     -d '{"count":10}' http://192.168.122.60:10080/api/workers
-curl -X DELETE -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/workers/rt-worker-010
-curl -X POST -H 'X-RT-Demo: 1' http://192.168.122.60:10080/api/teardown
+     -d '{"count":10}' http://$LAUNCHER_HOST:10080/api/workers
+curl -X DELETE -H 'X-RT-Demo: 1' http://$LAUNCHER_HOST:10080/api/workers/rt-worker-010
+curl -X POST -H 'X-RT-Demo: 1' http://$LAUNCHER_HOST:10080/api/teardown
 ```
 
 Во всех строках с `POST`/`DELETE` возможен также `403` — нет заголовка
@@ -894,7 +897,75 @@ bootstrap); поды медленные — живые не появились �
 preflight (уменьшение проходит, увеличение — `409`, `✗`); сбой `kubectl
 logs` в `teardown.sh` (только предупреждение). Ожидаемый результат —
 `Итого: пройдено N, не пройдено 0`. `unittest discover` этот тест не
-запускает.
+запускает. Адреса стенда stub-тест берёт из фиктивного `cluster.env` во временном
+каталоге (`RT_CONFIG`), поэтому настоящий `cluster.env` разработчика на результат не
+влияет; отдельный сценарий проверяет, что без конфига `demo.sh` завершается с кодом 1
+и подсказкой `cp cluster.env.example cluster.env` (так же `teardown.sh`), а
+`teardown.sh --help` работает.
+
+### 9.3. Конфигурация стенда в скриптах: `scripts/lib/config.sh`
+
+Имена узлов и IP есть только в `cluster.env` (образец — `cluster.env.example`); в
+`scripts/` и `k8s/` литералов адресов стенда нет. Каждый скрипт, которому нужны
+адреса, подключает библиотеку и вызывает три функции:
+
+```bash
+source "$(dirname "${BASH_SOURCE[0]}")/lib/config.sh"
+rt_load_config
+rt_require LAUNCHER_HOST NODE_IP   # ключи, нужные этому скрипту
+rt_validate
+```
+
+- `rt_load_config` — запоминает **непустые** значения ключей из окружения, делает
+  `source` файла `${RT_CONFIG:-<repo>/cluster.env}` (если он есть) и возвращает
+  значения окружения поверх файла: env > файл, пустая переменная окружения файл не
+  переопределяет. Затем вычисляет незаданные производные: `NFS_SERVER` и
+  `LAUNCHER_HOST` ← `CONTROL_IP`, `NODE_IP` ← `WORKER1_IP`, `NODES` ←
+  `"WORKER1_HOST WORKER2_HOST"`. `<repo>` — от `BASH_SOURCE` библиотеки
+  (`scripts/lib/../..`, без влияния `CDPATH`), а не от текущего каталога.
+- `rt_require VAR...` — для каждой пустой переменной печатает
+  `ОШИБКА: не задано VAR (в <файл> нет VAR | файл <файл> не найден); скопируйте cluster.env.example в cluster.env (cp cluster.env.example cluster.env)`
+  и завершает скрипт с `exit 1`.
+- `rt_validate` — проверяет формат непустых значений: хосты и IP (`CONTROL_*`,
+  `WORKER*_HOST/IP`, `NFS_SERVER`, `LAUNCHER_HOST`, `NODE_IP` и каждый узел из
+  `NODES`) — `^[A-Za-z0-9.:-]+$`, `NFS_PATH` — `^/[A-Za-z0-9._/-]*$`, `NFS_NET` —
+  `^[0-9./]+$`, `SSH_USER` — `^[a-z_][a-z0-9_-]*$`; ошибка — `exit 1`. Это же
+  гарантирует, что в `NFS_SERVER`/`NFS_PATH` нет символов, особых для `sed` в
+  `deploy.sh`.
+- `rt_is_local_node NODE` — истина, если `NODE` — текущая машина (`hostname -s`,
+  `hostname`, `CONTROL_HOST` или `CONTROL_IP`); используют `setup-nfs.sh` и
+  `load-image.sh`, чтобы обработать локальный узел без ssh.
+
+Внутренние имена библиотеки — с префиксом `_rt_`/`_RT_`, переменные подключающего
+скрипта (в том числе `ROOT`) не затрагиваются; библиотека работает под
+`set -euo pipefail`.
+
+Особенности скриптов:
+
+- `deploy.sh` подставляет `NFS_SERVER`/`NFS_PATH` вместо плейсхолдеров
+  `__NFS_SERVER__`/`__NFS_PATH__` в `k8s/10-shared-storage.yaml` (`sed` →
+  `kubectl apply -f -`, файл не меняется). Применять этот файл или весь `k8s/`
+  через `kubectl apply` напрямую нельзя.
+- `setup-nfs.sh` берёт `EXPORT_DIR`/`EXPORT_NET` из окружения, иначе из `NFS_PATH`/
+  `NFS_NET`; `setup-nfs.sh` и `load-image.sh` берут `SSH_USER` из конфига, иначе
+  `$SUDO_USER`.
+- Под обычным `sudo` `RT_CONFIG` пользователя не передаётся и читается
+  `<repo>/cluster.env`; другой файл — `sudo RT_CONFIG=/путь/cluster.env …` или
+  `sudo -E`.
+- `teardown.sh --help` работает без `cluster.env`.
+
+Тест библиотеки (bash, без сети и кластера):
+
+```bash
+tests/scripts/test_config_sh.sh   # exit 0, если все проверки прошли
+```
+
+Каждая проверка идёт в отдельном подшелле: ключи конфигурации снимаются из
+окружения, конфиг берётся из временного файла через `RT_CONFIG` с фиктивными
+адресами. Проверяются: чтение файла, приоритет env над файлом, производные
+значения, сообщения `rt_require` (нет файла / нет ключа), форматы `rt_validate`,
+`rt_is_local_node` и то, что `ROOT` вызывающего скрипта не меняется.
+`unittest discover` этот тест не запускает.
 
 ---
 
