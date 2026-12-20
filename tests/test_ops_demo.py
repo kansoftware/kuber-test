@@ -1,6 +1,6 @@
 """Тесты подкоманды demo (rt_ops.demo) и обёртки scripts/demo.sh.
 
-Перенос tests/scripts/test_demo_stub.sh: по тесту на каждый сценарий
+Перенос прежнего bash stub-теста demo: по тесту на каждый сценарий
 (а, б, б2, б3, в, г, д, д2, е, ж, ж2, з, и, к, л, м), проверки ``expect``
 — те же тексты. Сценарии идут in-process через ``cli.run(["demo"], rt)``
 с FakeCluster (launcher и kubectl), FakeTcp и виртуальными часами.
@@ -494,7 +494,7 @@ class OutputTest(DemoCase):
             self.out(rt),
         )
 
-    def test_status_summary_unavailable(self) -> None:
+    def test_summary_unavailable(self) -> None:
         """Сводка при недоступном /api/status — код 1 в выводе."""
         code, t, _c, _rt = self.run_demo(
             {**BUS_DOWN, "bootstrap_works": False, "status_fail": 1000},

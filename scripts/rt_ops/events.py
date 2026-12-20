@@ -1,4 +1,4 @@
-"""События шины из /api/status: что считать новым (EV_PY в demo.sh).
+"""События шины из /api/status: что считать новым (как в прежнем bash-демо).
 
 База — :class:`Baseline` (events_epoch и events_seq, снятые перед
 командой; в bash — строка «epoch:seq»). Не получена — ``None`` (в bash —
@@ -44,7 +44,7 @@ class Baseline:
 
     @property
     def text(self) -> str:
-        """Строка «epoch:seq» (как печатал seq_now)."""
+        """Строка «epoch:seq» (как в прежнем bash-демо)."""
         return f"{self.epoch}:{self.seq}"
 
 
@@ -66,7 +66,10 @@ class Rendered:
 
 
 def _int(value: object) -> int:
-    """``int(value or 0)`` как в EV_PY (может бросить ValueError/TypeError)."""
+    """``int(value or 0)``, как в прежнем bash-демо.
+
+    Может бросить ValueError/TypeError.
+    """
     result: int = int(value or 0)  # type: ignore[call-overload]
     return result
 
@@ -83,7 +86,7 @@ def baseline_from(status: Status | None) -> Baseline | None:
 
 
 def take_baseline(client: LauncherClient, clock: Clock) -> Baseline | None:
-    """seq_now: до 3 попыток через 1 с; не удалось — None."""
+    """База событий: до 3 попыток через 1 с; не удалось — None."""
     for attempt in range(1, BASELINE_TRIES + 1):
         base = baseline_from(client.status())
         if base is not None:

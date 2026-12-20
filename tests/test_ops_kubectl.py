@@ -244,7 +244,7 @@ class KubectlTest(unittest.TestCase):
 
 
 class FakeClusterKubectlTest(unittest.TestCase):
-    """Фейковый kubectl ведёт себя как в test_demo_stub.sh."""
+    """Фейковый kubectl ведёт себя как в прежнем bash stub-тесте demo."""
 
     def setUp(self) -> None:
         """Кластер «всё готово» и Kubectl к нему."""

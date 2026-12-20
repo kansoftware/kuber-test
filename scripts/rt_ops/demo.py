@@ -3,17 +3,16 @@
 Пошаговый сценарий: preflight (готовность, при необходимости bootstrap),
 затем шаги 1–9 с проверками ✓/✗. ✗ не прерывают сценарий; в конце —
 итог «Проверок: N, ошибок: M» и код 1, если были ✗. Тексты совпадают с
-bash-версией; меняются только псевдокоманды в строках ``$ …``:
+bash-версией; меняются только псевдокоманды в строках ``$ …``: вместо
+имён bash-функций и вызова nc печатаются ``$ GET /api/status (сводка)``,
+``$ события шины после seq N: <типы> <worker>`` и
+``$ tcp IP:P (аналог: echo | nc -w 3 IP P)``.
 
-* ``$ status_summary`` → ``$ GET /api/status (сводка)``;
-* ``$ events_since …`` → ``$ события шины после seq N: <типы> <worker>``;
-* ``$ echo | nc -w 3 IP P`` → ``$ tcp IP:P (аналог: echo | nc -w 3 IP P)``.
-
-Bash-протоколы и их замена: ``ready_state`` (строки и код) —
+Bash-протоколы и их замена: проверка готовности (строки и код) —
 :func:`~rt_ops.status.ready_problems`; база «epoch:seq» с сентинелом
-«-» — :class:`~rt_ops.events.Baseline` или ``None``; EV_PY —
-:mod:`rt_ops.events`; ``post`` с ``-w '%{http_code}'`` —
-:class:`~rt_ops.launcher_api.LauncherClient`; ``nc`` —
+«-» — :class:`~rt_ops.events.Baseline` или ``None``; встроенный
+Python-скрипт отбора событий — :mod:`rt_ops.events`; ``post`` с
+``-w '%{http_code}'`` — :class:`~rt_ops.launcher_api.LauncherClient`; ``nc`` —
 :class:`~rt_ops.runtime.TcpConnector`; шаг 9 вызывает teardown в том
 же процессе (код — как у ``scripts/teardown.sh``).
 """
@@ -148,8 +147,8 @@ class _Demo:
         stream.write(text)
         stream.flush()
 
-    def status_summary(self) -> None:
-        """``run "status_summary"``: сводка /api/status; нет — код 1."""
+    def show_summary(self) -> None:
+        """Сводка /api/status (шаг «статус»); нет — код 1."""
         self.con.cmd("GET /api/status (сводка)")
         st = self.client.status()
         if st is None:
@@ -199,7 +198,7 @@ class _Demo:
     # --- состояние кластера ------------------------------------------------
 
     def problems(self) -> list[status.Problem]:
-        """ready_state: невыполненные условия готовности."""
+        """Невыполненные условия готовности (как в прежнем bash-демо)."""
         rr = self.k.ready_replicas("redis-bus")
         return status.ready_problems(self.client.status(), rr)
 
@@ -244,7 +243,7 @@ class _Demo:
         return self.k.count("deploy", WORKER_ROLE)
 
     def baseline(self, where: str) -> Baseline | None:
-        """seq_now и baseline_ok: база событий; нет — ✗ с пояснением."""
+        """База событий для проверок; нет — ✗ с пояснением."""
         base = events.take_baseline(self.client, self.clock)
         if base is None:
             self.con.note(
@@ -318,7 +317,7 @@ class _Demo:
                 bad = self.problems()
             if bad and status.only_alive_missing(bad):
                 con.note(f"не готово: {bad[0].text}")
-                self.status_summary()
+                self.show_summary()
                 raise OpsError(
                     "Deployment'ы есть, pod'ы не прислали heartbeat за"
                     f" {timeout} с — смотрите kubectl -n {NS} get pods /"
@@ -339,7 +338,7 @@ class _Demo:
         con.note("демо не готово, не выполнены условия:")
         for p in bad:
             con.print(f"  - {p.text}")
-        self.status_summary()
+        self.show_summary()
         if bad[0].kind == "running":
             con.note("bootstrap уже идёт — ждём его завершения")
         else:
@@ -362,7 +361,7 @@ class _Demo:
                 )
         con.note(f"ждём готовности (до {timeout} с)")
         if self.wait_ready(timeout):
-            self.status_summary()
+            self.show_summary()
             raise OpsError(f"демо не готово за {timeout} с")
         con.note("готово")
 
@@ -376,7 +375,7 @@ class _Demo:
         )
         k.show("get", "pods", "-o", "wide")
         k.show("get", "deploy,svc,job")
-        self.status_summary()
+        self.show_summary()
         k.show(
             "exec",
             "deploy/redis-bus",

@@ -8,7 +8,7 @@ HTTP и TCP. Сценарии получают Runtime параметром, п�
 * :class:`SubprocessRunner` — subprocess.run и shutil.which;
 * :class:`UrllibTransport` — urllib.request; нет ответа -> status None;
 * :class:`SocketTcp` — socket.create_connection: отправить данные и
-  читать до EOF или таймаута (замена ``echo | nc -w 3 IP P``).
+  читать до EOF или таймаута (TCP-проверка шага 2 demo вместо nc).
 """
 
 import http.client

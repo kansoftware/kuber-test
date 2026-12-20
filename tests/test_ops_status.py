@@ -1,4 +1,4 @@
-"""Тесты rt_ops.status: ready_problems (ready_state) и summary_lines."""
+"""Тесты rt_ops.status: ready_problems и summary_lines."""
 
 import unittest
 from typing import Any
@@ -28,7 +28,7 @@ def ready(**over: Any) -> dict[str, Any]:
 
 
 class ReadyProblemsTest(unittest.TestCase):
-    """Каждая ветка ready_state, порядок и тексты."""
+    """Каждое условие готовности, порядок и тексты."""
 
     def test_ready(self) -> None:
         """Всё выполнено — пусто."""
@@ -152,7 +152,7 @@ class AliveNamesTest(unittest.TestCase):
 
 
 class SummaryLinesTest(unittest.TestCase):
-    """summary_lines повторяет status_summary (print Python)."""
+    """summary_lines повторяет сводку прежнего bash-демо (print Python)."""
 
     def test_full(self) -> None:
         """Все поля; dict/None печатаются как в Python."""

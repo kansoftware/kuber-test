@@ -1,4 +1,4 @@
-"""Тесты rt_ops.events: отбор новых событий шины (как EV_PY в demo.sh)."""
+"""Тесты rt_ops.events: отбор новых событий шины (как в прежнем bash-демо)."""
 
 import unittest
 from typing import Any
@@ -49,7 +49,7 @@ def seqs(new: NewEvents) -> list[int]:
 
 
 class BaselineTest(unittest.TestCase):
-    """Baseline из статуса (как seq_now) и take_baseline с повторами."""
+    """Baseline из статуса и take_baseline с повторами (как в bash-демо)."""
 
     def test_from_status(self) -> None:
         """events_epoch/events_seq; нет — '' и 0; мусор — None."""
@@ -239,7 +239,7 @@ class RenderTest(unittest.TestCase):
     """format_event, summary_line и render (режим show)."""
 
     def test_format_event_utc(self) -> None:
-        """Время — UTC, поля выровнены как в EV_PY."""
+        """Время — UTC, поля выровнены как в прежнем bash-демо."""
         e = ev(
             7,
             "started",

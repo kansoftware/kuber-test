@@ -1,7 +1,7 @@
 """Тесты rt_ops.clusterenv и паритета со scripts/lib/config.sh.
 
 Случаи собраны в таблицу :data:`CASES` (перенос проверок
-tests/scripts/test_config_sh.sh, по одному случаю на каждый ``expect``,
+прежнего bash-теста config.sh, по одному случаю на каждый ``expect``,
 плюс дополнительные). Каждый случай:
 
 * :class:`ClusterEnvCases` — прогоняется через Python и сверяется с
@@ -466,7 +466,7 @@ CASES: list[Case] = [
         ),
     ),
     Case(name="perm_ok", expect="0644: exit 0", mode=0o644),
-    # --- дополнительные случаи (нет в test_config_sh.sh) ---
+    # --- дополнительные случаи (не было в прежнем bash-тесте) ---
     Case(
         name="crlf",
         expect="CRLF: \\r в конце строки отбрасывается",

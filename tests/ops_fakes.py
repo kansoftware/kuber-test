@@ -1,7 +1,7 @@
-"""Фейки внешнего мира для тестов rt_ops (замена test_demo_stub.sh).
+"""Фейки внешнего мира для тестов rt_ops (замена bash stub-теста demo).
 
 :class:`FakeCluster` — перенос фейковых curl и kubectl из
-tests/scripts/test_demo_stub.sh: одно состояние ``st`` (те же ключи, что
+прежнего bash stub-теста: одно состояние ``st`` (те же ключи, что
 JSON в ``$STATE``) и обработчики, сопоставляющие запрос по argv/URL. Он
 одновременно :class:`~rt_ops.runtime.Transport` (launcher на
 ``http://HOST:10080``) и :class:`~rt_ops.runtime.CommandRunner`

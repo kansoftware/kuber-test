@@ -1,8 +1,9 @@
 """Разбор /api/status: готовность демо и краткая сводка.
 
-* :func:`ready_problems` — ready_state из demo.sh: невыполненные условия
-  готовности в том же порядке и с теми же текстами; пусто — всё готово.
-* :func:`summary_lines` — status_summary: строки, которые печатал
+* :func:`ready_problems` — проверка готовности прежнего bash-демо:
+  невыполненные условия готовности в том же порядке и с теми же
+  текстами; пусто — всё готово.
+* :func:`summary_lines` — сводка прежнего bash-демо: строки, которые печатал
   Python-однострочник (``print`` с несколькими аргументами, ``dict``
   в repr).
 * :func:`alive_names` — alive_names: живые по heartbeat, сортированы.
@@ -28,7 +29,7 @@ class Problem:
 
 
 def ready_problems(status: Status | None, redis_ready: int) -> list[Problem]:
-    """Невыполненные условия готовности (порядок и тексты ready_state).
+    """Невыполненные условия готовности (как в прежнем bash-демо).
 
     status — /api/status (None — недоступен), redis_ready — readyReplicas
     Deployment'а redis-bus. Пустой список — демо готово.
@@ -78,7 +79,7 @@ def alive_names(status: Status | None) -> list[str]:
 
 
 def summary_lines(status: Status) -> list[str]:
-    """Строки краткой сводки (status_summary)."""
+    """Строки краткой сводки (как в прежнем bash-демо)."""
     s = status
     b = s.get("bootstrap") or {}
     pods = s.get("pods") or []
